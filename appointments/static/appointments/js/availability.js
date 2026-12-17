@@ -14,6 +14,7 @@ document.addEventListener("DOMContentLoaded", () => {
     window.EXCLUDE_CITA_ID || hourInput.dataset.excludeCitaId;
   const placeholder = new Option("Seleccione una hora", "");
   const unavailableLabel = hourInput.dataset.unavailableLabel;
+  const availabilityError = hourInput.dataset.availabilityError;
   if (!unavailableLabel) {
     console.error("Falta la etiqueta de horas no disponibles");
     return;
@@ -74,6 +75,7 @@ document.addEventListener("DOMContentLoaded", () => {
     try {
       const availability = await fetchAvailability(serviceId, day);
       if (serial !== requestSerial || availability === null) return;
+      hourInput.setCustomValidity("");
       renderHours(availability, selected, preserveUnavailableSelection);
       if (Number.isFinite(availability.refresh_in_ms) && availability.refresh_in_ms > 0) {
         refreshTimer = setTimeout(
@@ -85,6 +87,8 @@ document.addEventListener("DOMContentLoaded", () => {
       if (serial !== requestSerial) return;
       console.error("No se pudo cargar la disponibilidad", error);
       renderHours({ available: [], unavailable: [] }, "");
+      hourInput.setCustomValidity(availabilityError);
+      hourInput.reportValidity();
     }
   };
 

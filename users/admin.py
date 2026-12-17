@@ -4,6 +4,7 @@ from django.contrib.auth.models import User
 from django.utils.translation import gettext_lazy as _
 
 from core.admin_badges import neutral_badge, status_badge
+from appointments.services.locking import AvailabilityDeleteAdminMixin
 from .models import UserProfile
 
 # ─── 0) Des‐registrar el admin por defecto ───────────────────
@@ -24,7 +25,7 @@ class UserProfileInline(admin.StackedInline):
 
 
 # ─── 2) Admin personalizado ─────────────────────────────────
-class UserAdmin(BaseUserAdmin):
+class UserAdmin(AvailabilityDeleteAdminMixin, BaseUserAdmin):
     list_display = (
         'username', 'email', 'first_name', 'last_name',
         'tel_badge',      # teléfono

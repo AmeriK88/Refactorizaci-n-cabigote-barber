@@ -194,32 +194,68 @@ def get_schedule_conflicts(*, day, windows=None, exclude_cita_id=None, use_speci
     ]
 
 
-def has_duration_conflict(*, fecha_hora_inicio, new_minutes, exclude_cita_id=None):
-    citas = Cita.objects.filter(fecha__date=fecha_hora_inicio.date())
-    if exclude_cita_id:
-        citas = citas.exclude(id=exclude_cita_id)
+def _has_duration_conflict(
+    citas, *, fecha_hora_inicio, new_minutes, exclude_cita_id=None,
+    duration_overrides=None,
+):
     return any(
         overlaps(
             cita.fecha,
-            int(getattr(cita.servicio, "duracion", 30) or 30),
+            (
+                duration_overrides[cita.servicio_id]
+                if duration_overrides and cita.servicio_id in duration_overrides
+                else int(getattr(cita.servicio, "duracion", 30) or 30)
+            ),
             fecha_hora_inicio,
             new_minutes,
         )
-        for cita in citas.select_related("servicio")
+        for cita in citas
+        if cita.pk != exclude_cita_id
+    )
+
+
+def has_duration_conflict(
+    *, fecha_hora_inicio, new_minutes, exclude_cita_id=None, duration_overrides=None
+):
+    citas = Cita.objects.filter(
+        fecha__date=fecha_hora_inicio.date()
+    ).select_related("servicio")
+    return _has_duration_conflict(
+        citas,
+        fecha_hora_inicio=fecha_hora_inicio,
+        new_minutes=new_minutes,
+        exclude_cita_id=exclude_cita_id,
+        duration_overrides=duration_overrides,
+    )
+
+
+def _validation_context(day):
+    return (
+        HorarioEspecial.objects.filter(fecha=day).first(),
+        FechaBloqueada.objects.filter(fecha=day).exists(),
+        list(BloqueoHora.objects.filter(fecha=day)),
+        list(Cita.objects.filter(fecha__date=day).select_related("servicio")),
     )
 
 
 def validate_datetime_for_booking(
-    *, fecha, hora, fecha_hora, service_minutes, exclude_cita_id=None
+    *, fecha, hora, fecha_hora, service_minutes, exclude_cita_id=None,
+    duration_overrides=None, _context=None,
 ):
-    if FechaBloqueada.objects.filter(fecha=fecha).exists():
+    special, blocked, blocks, citas = (
+        _validation_context(fecha) if _context is None else _context
+    )
+    if blocked:
         raise ValidationError({"fecha": "Esta fecha está bloqueada. Selecciona otra."})
 
-    special = HorarioEspecial.objects.filter(fecha=fecha).exists()
     if fecha.weekday() >= 5 and not special:
         raise ValidationError({"fecha": "¡El finde no curro mi niño!"})
 
-    if not _is_in_schedule(fecha, hora, service_minutes):
+    windows = (
+        ((special.hora_apertura, special.hora_cierre),)
+        if special else STANDARD_WINDOWS
+    )
+    if not _is_in_schedule(fecha, hora, service_minutes, windows):
         raise ValidationError(
             {
                 "hora": (
@@ -229,7 +265,7 @@ def validate_datetime_for_booking(
             }
         )
 
-    for bloqueo in BloqueoHora.objects.filter(fecha=fecha):
+    for bloqueo in blocks:
         if overlaps_block(fecha_hora, service_minutes, bloqueo):
             raise ValidationError(
                 {
@@ -241,12 +277,33 @@ def validate_datetime_for_booking(
                 }
             )
 
-    if has_duration_conflict(
+    if _has_duration_conflict(
+        citas,
         fecha_hora_inicio=fecha_hora,
         new_minutes=service_minutes,
         exclude_cita_id=exclude_cita_id,
+        duration_overrides=duration_overrides,
     ):
         raise ValidationError({"hora": "Ya hay una cita que se solapa con ese horario."})
+
+
+def validate_service_duration_change(service, minutes):
+    previous_day = None
+    context = None
+    for cita in Cita.objects.filter(servicio=service).order_by("fecha").iterator():
+        day, hour, start = normalize_booking_datetime(fecha=cita.fecha, hora=cita.hora)
+        if day != previous_day:
+            context = _validation_context(day)
+            previous_day = day
+        validate_datetime_for_booking(
+            fecha=day,
+            hora=hour,
+            fecha_hora=start,
+            service_minutes=minutes,
+            exclude_cita_id=cita.pk,
+            duration_overrides={service.pk: minutes},
+            _context=context,
+        )
 
 
 def get_available_start_hours_for_date(

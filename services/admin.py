@@ -1,9 +1,12 @@
 from django.contrib import admin
 from django.utils.html import format_html
+from appointments.forms import ServicioAvailabilityAdminForm
+from appointments.services.locking import AvailabilityAdminMixin
 from .models import Servicio
 
 @admin.register(Servicio)
-class ServicioAdmin(admin.ModelAdmin):
+class ServicioAdmin(AvailabilityAdminMixin, admin.ModelAdmin):
+    form = ServicioAvailabilityAdminForm
     list_display = ('nombre', 'descripcion', 'precio', 'imagen_preview', 'duracion')
     search_fields  = ('nombre',)
     ordering       = ('nombre',)

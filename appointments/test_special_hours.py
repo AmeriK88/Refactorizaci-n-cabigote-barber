@@ -343,7 +343,7 @@ class AvailabilityPriorityTests(TestCase):
             {"service_id": self.service.pk, "date": self.day.isoformat()},
         )
         request.user = self.user
-        with self.assertNumQueries(5):
+        with self.assertNumQueries(7):
             response = availability_for_date(request)
         self.assertEqual(response.status_code, 200)
 

@@ -103,6 +103,19 @@ class BloqueoHora(models.Model):
         return f"{self.fecha} from {self.hora_inicio.strftime('%H:%M')} to {self.hora_fin.strftime('%H:%M')}"
 
 
+class BookingAvailabilityLock(models.Model):
+    id = models.PositiveSmallIntegerField(primary_key=True, default=1, editable=False)
+    version = models.PositiveBigIntegerField(default=0)
+
+    class Meta:
+        constraints = [
+            models.CheckConstraint(
+                condition=models.Q(id=1),
+                name="appointments_availability_lock_singleton",
+            ),
+        ]
+
+
 class HorarioEspecial(models.Model):
     fecha = models.DateField(unique=True, verbose_name=_("Fecha"))
     hora_apertura = models.TimeField(verbose_name=_("Hora de apertura"))

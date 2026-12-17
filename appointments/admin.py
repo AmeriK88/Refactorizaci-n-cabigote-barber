@@ -21,12 +21,13 @@ from django.urls import path, reverse
 from django.utils import timezone
 from django.utils.html import format_html
 
-from .forms import CitaAdminForm
+from .forms import BloqueoHoraAdminForm, CitaAdminForm, FechaBloqueadaAdminForm
 from .models import BloqueoHora, Cita, FechaBloqueada, HorarioEspecial
 from .services.admin_stats import (
     count_appointments_by_month,
     render_monthly_chart_png_base64,
 )
+from .services.locking import AvailabilityAdminMixin
 
 
 # ────────────────────────────────────────────────────────────────────────────────
@@ -109,7 +110,7 @@ class YearFilter(admin.SimpleListFilter):
 # CITA ADMIN
 # ────────────────────────────────────────────────────────────────────────────────
 @admin.register(Cita)
-class CitaAdmin(admin.ModelAdmin):
+class CitaAdmin(AvailabilityAdminMixin, admin.ModelAdmin):
     """Appointment management + stats chart (clean admin)."""
 
     form = CitaAdminForm
@@ -245,9 +246,10 @@ class CitaAdmin(admin.ModelAdmin):
 # DATE BLOCKED - ADMIN
 # ────────────────────────────────────────────────────────────────────────────────
 @admin.register(FechaBloqueada)
-class FechaBloqueadaAdmin(admin.ModelAdmin):
+class FechaBloqueadaAdmin(AvailabilityAdminMixin, admin.ModelAdmin):
     """Block whole dates (no appointments allowed)."""
 
+    form = FechaBloqueadaAdminForm
     list_display = ("fecha", "razon", "tiene_bloqueos", "ver_bloqueos_link")
     search_fields = ("fecha", "razon")
     list_filter = ("fecha",)
@@ -274,16 +276,17 @@ class FechaBloqueadaAdmin(admin.ModelAdmin):
 # BLOCK HRS - ADMIN
 # ────────────────────────────────────────────────────────────────────────────────
 @admin.register(BloqueoHora)
-class BloqueoHoraAdmin(admin.ModelAdmin):
+class BloqueoHoraAdmin(AvailabilityAdminMixin, admin.ModelAdmin):
     """Block hour ranges within a specific date."""
 
+    form = BloqueoHoraAdminForm
     list_display = ("fecha", "hora_inicio", "hora_fin", "razon")
     list_filter = ("fecha",)
     search_fields = ("fecha", "razon")
 
 
 @admin.register(HorarioEspecial)
-class HorarioEspecialAdmin(admin.ModelAdmin):
+class HorarioEspecialAdmin(AvailabilityAdminMixin, admin.ModelAdmin):
     list_display = ("fecha", "hora_apertura", "hora_cierre", "razon")
     list_filter = ("fecha",)
     search_fields = ("fecha", "razon")
@@ -330,8 +333,10 @@ class HorarioEspecialAdmin(admin.ModelAdmin):
             return
         super().delete_model(request, obj)
 
-    def delete_view(self, request, object_id, extra_context=None):
+    def _delete_view(self, request, object_id, extra_context=None):
         obj = self.get_object(request, object_id)
+        if obj and request.method == "POST" and not self.has_delete_permission(request, obj):
+            raise PermissionDenied
         if obj and request.method == "POST" and self._conflicts_after_delete(obj):
             conflicts = self._conflicts_after_delete(obj)
             self.message_user(
@@ -341,7 +346,7 @@ class HorarioEspecialAdmin(admin.ModelAdmin):
                 level=messages.ERROR,
             )
             return redirect("admin:appointments_horarioespecial_changelist")
-        return super().delete_view(request, object_id, extra_context)
+        return super()._delete_view(request, object_id, extra_context)
 
     def delete_queryset(self, request, queryset):
         protected = []

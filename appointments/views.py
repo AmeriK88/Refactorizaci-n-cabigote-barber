@@ -2,6 +2,7 @@ from django.contrib import messages
 from django.contrib.auth.decorators import login_required
 from django.core.exceptions import ValidationError
 from django.core.paginator import Paginator
+from django.db import transaction
 from django.db.models import Sum
 from django.http import HttpResponse, JsonResponse
 from django.shortcuts import get_object_or_404, redirect, render
@@ -17,7 +18,7 @@ from core.decorators import handle_exceptions
 from services.models import Servicio
 
 from .forms import CitaForm
-from .models import Cita
+from .models import BookingAvailabilityLock, Cita
 from .services.forms import apply_validation_error_to_form
 from .services.availability import (
     build_calendar_constraints,
@@ -31,6 +32,7 @@ from .services.notifications import (
     notify_booking_deleted,
     notify_booking_updated,
 )
+from .services.locking import availability_post, notify_after_commit
 
 
 def _escape_ics_text(value):
@@ -95,66 +97,54 @@ def _build_cita_ics(cita):
 @login_required
 @handle_exceptions
 def reservar_cita(request, servicio_id=None):
-    servicio_seleccionado = (
-        Servicio.objects.filter(id=servicio_id).first() if servicio_id else None
-    )
-
-    def calendar_payload():
-        fechas_ocupadas, fechas_bloqueadas, horas_ocupadas_por_fecha, bloqueos_por_fecha = (
-            build_calendar_constraints()
-        )
-        return {
-            "fechas_ocupadas": fechas_ocupadas,
-            "fechas_bloqueadas": fechas_bloqueadas,
-            "horas_ocupadas_por_fecha": horas_ocupadas_por_fecha,
-            "bloqueos_por_fecha": bloqueos_por_fecha,
-        }   
-
     if request.method == "POST":
-        form = CitaForm(request.POST)
-        if form.is_valid():
-            fecha, hora, fecha_hora = normalize_booking_datetime(
-                fecha=form.cleaned_data["fecha"],
-                hora=form.cleaned_data["hora"],
+        result = _reservar_cita_post(request)
+        if isinstance(result, HttpResponse):
+            return result
+        form = result
+    else:
+        servicio = Servicio.objects.filter(id=servicio_id).first() if servicio_id else None
+        form = CitaForm(initial={"servicio": servicio} if servicio else {})
+    fechas, bloqueadas, horas, bloqueos = build_calendar_constraints()
+    return render(request, "appointments/reservar_cita.html", {
+        "form": form,
+        "fechas_ocupadas": fechas,
+        "fechas_bloqueadas": bloqueadas,
+        "horas_ocupadas_por_fecha": horas,
+        "bloqueos_por_fecha": bloqueos,
+    })
+
+
+@availability_post
+def _reservar_cita_post(request):
+    form = CitaForm(request.POST)
+    if form.is_valid():
+        fecha, hora, fecha_hora = normalize_booking_datetime(
+            fecha=form.cleaned_data["fecha"], hora=form.cleaned_data["hora"]
+        )
+        try:
+            validate_datetime_for_booking(
+                fecha=fecha,
+                hora=hora,
+                fecha_hora=fecha_hora,
+                service_minutes=int(form.cleaned_data["servicio"].duracion or 30),
             )
-
-            try:
-                service_minutes = int(
-                    getattr(form.cleaned_data["servicio"], "duracion", 30) or 30
+        except ValidationError as error:
+            apply_validation_error_to_form(form, error)
+        if not form.errors:
+            cita = form.save(commit=False)
+            cita.usuario = request.user
+            cita.fecha = fecha_hora
+            cita.hora = hora
+            cita.save()
+            transaction.on_commit(
+                lambda: messages.success(
+                    request, "¡Viejito! Ya tienes tu cita confirmada. ¡Esa es niñote!"
                 )
-
-                validate_datetime_for_booking(
-                    fecha=fecha,
-                    hora=hora,
-                    fecha_hora=fecha_hora,
-                    service_minutes=service_minutes,
-                )
-
-            except ValidationError as e:
-                apply_validation_error_to_form(form, e)
-
-            if not form.errors:
-                cita = form.save(commit=False)
-                cita.usuario = request.user
-                cita.fecha = fecha_hora
-                cita.hora = hora
-                cita.save()
-
-                # TO-DO: may result in a slow process - pdt review test.
-                notify_booking_created(request.user.email, cita)
-
-                messages.success(request, "¡Viejito! Ya tienes tu cita confirmada. ¡Esa es niñote!")
-                return redirect("users:perfil_usuario")
-
-        # Only if errors
-        ctx = {"form": form, **calendar_payload()}
-        return render(request, "appointments/reservar_cita.html", ctx)
-
-    # GET
-    initial = {"servicio": servicio_seleccionado} if servicio_seleccionado else {}
-    form = CitaForm(initial=initial)
-    ctx = {"form": form, **calendar_payload()}
-    return render(request, "appointments/reservar_cita.html", ctx)
+            )
+            notify_after_commit(request, notify_booking_created, request.user.email, cita)
+            return redirect("users:perfil_usuario")
+    return form
 
 
 
@@ -223,53 +213,21 @@ def ver_citas(request):
 @login_required
 @handle_exceptions
 def editar_cita(request, cita_id):
-    cita = get_object_or_404(Cita, id=cita_id, usuario=request.user)
-
-    if cita.fecha < timezone.now():
-        messages.error(request, "¡Ñooosss! ¡Se te fue el baifo! La fecha ya pasó.")
-        return redirect("appointments:ver_citas")
+    if request.method == "POST":
+        result = _editar_cita_post(request, cita_id)
+        if isinstance(result, HttpResponse):
+            return result
+        form, cita = result
+    else:
+        cita = get_object_or_404(Cita, id=cita_id, usuario=request.user)
+        if cita.fecha < timezone.now():
+            messages.error(request, "¡Ñooosss! ¡Se te fue el baifo! La fecha ya pasó.")
+            return redirect("appointments:ver_citas")
+        form = CitaForm(instance=cita)
 
     fechas_ocupadas, fechas_bloqueadas, horas_ocupadas_por_fecha, bloqueos_por_fecha = (
         build_calendar_constraints(exclude_cita_id=cita_id)
     )
-
-
-    if request.method == "POST":
-        form = CitaForm(request.POST, instance=cita)
-        if form.is_valid():
-            fecha, hora, fecha_hora = normalize_booking_datetime(
-                fecha=form.cleaned_data["fecha"],
-                hora=form.cleaned_data["hora"],
-            )
-
-            try:
-                service_minutes = int(
-                    getattr(form.cleaned_data["servicio"], "duracion", 30) or 30
-                )
-
-                validate_datetime_for_booking(
-                    fecha=fecha,
-                    hora=hora,
-                    fecha_hora=fecha_hora,
-                    service_minutes=service_minutes,
-                    exclude_cita_id=cita_id,
-                )
-
-            except ValidationError as e:
-                apply_validation_error_to_form(form, e)
-
-            if not form.errors:
-                cita = form.save(commit=False)
-                cita.fecha = fecha_hora
-                cita.hora = hora
-                cita.save()
-
-                notify_booking_updated(request.user.email, cita)
-                messages.success(request, "¡Eres un puntal! Actualizaste tu cita.")
-                return redirect("appointments:ver_citas")
-    else:
-        form = CitaForm(instance=cita)
-
     return render(
         request,
         "appointments/editar_cita.html",
@@ -284,12 +242,52 @@ def editar_cita(request, cita_id):
     )
 
 
+@availability_post
+def _editar_cita_post(request, cita_id):
+    cita = get_object_or_404(Cita, id=cita_id, usuario=request.user)
+    if cita.fecha < timezone.now():
+        messages.error(request, "¡Ñooosss! ¡Se te fue el baifo! La fecha ya pasó.")
+        return redirect("appointments:ver_citas")
+    form = CitaForm(request.POST, instance=cita)
+    if form.is_valid():
+        fecha, hora, fecha_hora = normalize_booking_datetime(
+            fecha=form.cleaned_data["fecha"], hora=form.cleaned_data["hora"]
+        )
+        try:
+            validate_datetime_for_booking(
+                fecha=fecha,
+                hora=hora,
+                fecha_hora=fecha_hora,
+                service_minutes=int(form.cleaned_data["servicio"].duracion or 30),
+                exclude_cita_id=cita_id,
+            )
+        except ValidationError as error:
+            apply_validation_error_to_form(form, error)
+        if not form.errors:
+            cita = form.save(commit=False)
+            cita.fecha = fecha_hora
+            cita.hora = hora
+            cita.save()
+            transaction.on_commit(
+                lambda: messages.success(request, "¡Eres un puntal! Actualizaste tu cita.")
+            )
+            notify_after_commit(request, notify_booking_updated, request.user.email, cita)
+            return redirect("appointments:ver_citas")
+    return form, cita
+
+
 
 # DELETE APPOINTMENT
 @login_required
 @handle_exceptions
 def eliminar_cita(request, cita_id):
-    cita = get_object_or_404(Cita, id=cita_id, usuario=request.user)
+    if request.method == "POST":
+        result = _eliminar_cita_post(request, cita_id)
+        if isinstance(result, HttpResponse):
+            return result
+        cita = result
+    else:
+        cita = get_object_or_404(Cita, id=cita_id, usuario=request.user)
 
     if not cita.puede_cancelar():
         return render(
@@ -300,22 +298,27 @@ def eliminar_cita(request, cita_id):
                 "error_message": "¡Mi niño! No puedes cancelar citas con 24hrs de antelación.",
             },
         )
-
-    if request.method == "POST":
-        cita_detalle = {
-            "usuario": request.user.get_full_name() or request.user.username,
-            "email": request.user.email,
-            "servicio": cita.servicio.nombre,
-            "fecha": cita.fecha,
-            "hora": cita.hora,
-        }
-
-        cita.delete()
-        notify_booking_deleted(cita_detalle["email"], cita_detalle)
-        messages.success(request, "¡Fuerte loco! Has cancelado tu cita.")
-        return redirect("appointments:ver_citas")
-
     return render(request, "appointments/eliminar_cita.html", {"cita": cita})
+
+
+@availability_post
+def _eliminar_cita_post(request, cita_id):
+    cita = get_object_or_404(Cita, id=cita_id, usuario=request.user)
+    if not cita.puede_cancelar():
+        return cita
+    cita_detalle = {
+        "usuario": request.user.get_full_name() or request.user.username,
+        "email": request.user.email,
+        "servicio": cita.servicio.nombre,
+        "fecha": cita.fecha,
+        "hora": cita.hora,
+    }
+    cita.delete()
+    transaction.on_commit(
+        lambda: messages.success(request, "¡Fuerte loco! Has cancelado tu cita.")
+    )
+    notify_after_commit(request, notify_booking_deleted, cita_detalle["email"], cita_detalle)
+    return redirect("appointments:ver_citas")
 
 
 
@@ -332,27 +335,36 @@ def availability_for_date(request):
     if not day:
         return JsonResponse({"unavailable": []}, status=400)
 
-    servicio = get_object_or_404(Servicio.objects.only("id", "duracion"), id=service_id)
-    service_minutes = int(getattr(servicio, "duracion", 30) or 30)
-
     exclude_cita_id = request.GET.get("exclude_cita_id")
     exclude_cita_id = int(exclude_cita_id) if exclude_cita_id and exclude_cita_id.isdigit() else None
-    if exclude_cita_id:
-        citas = Cita.objects.all()
-        if not (
-            request.user.is_staff
-            and request.user.has_perm("appointments.change_cita")
-        ):
-            citas = citas.filter(usuario=request.user)
-        get_object_or_404(citas, pk=exclude_cita_id)
-
-    earliest_start = minimum_booking_start()
-    available, unavailable = get_booking_availability_for_date(
-        day=day,
-        service_minutes=service_minutes,
-        exclude_cita_id=exclude_cita_id,
-        earliest_start=earliest_start,
-    )
+    for _ in range(3):
+        version = BookingAvailabilityLock.objects.values_list("version", flat=True).get(pk=1)
+        if exclude_cita_id:
+            citas = Cita.objects.all()
+            if not (
+                request.user.is_staff
+                and request.user.has_perm("appointments.change_cita")
+            ):
+                citas = citas.filter(usuario=request.user)
+            get_object_or_404(citas, pk=exclude_cita_id)
+        servicio = get_object_or_404(
+            Servicio.objects.only("id", "duracion"), id=service_id
+        )
+        service_minutes = int(getattr(servicio, "duracion", 30) or 30)
+        earliest_start = minimum_booking_start()
+        available, unavailable = get_booking_availability_for_date(
+            day=day,
+            service_minutes=service_minutes,
+            exclude_cita_id=exclude_cita_id,
+            earliest_start=earliest_start,
+        )
+        if BookingAvailabilityLock.objects.values_list("version", flat=True).get(pk=1) == version:
+            break
+    else:
+        return JsonResponse(
+            {"error": "La disponibilidad está cambiando. Inténtalo de nuevo."},
+            status=503,
+        )
     refresh_in_ms = None
     if available:
         _, _, next_start = normalize_booking_datetime(fecha=day, hora=available[0])

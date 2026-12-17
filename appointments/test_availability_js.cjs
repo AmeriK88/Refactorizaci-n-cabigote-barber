@@ -38,7 +38,10 @@ function setup({ responses, date, service = "1", selected = "", excludeId = "" }
   const serviceInput = input(service);
   const hourInput = input(selected);
   hourInput.dataset.unavailableLabel = "(No disponible)";
+  hourInput.dataset.availabilityError = "No se pudo consultar la disponibilidad.";
   hourInput.dataset.excludeCitaId = excludeId;
+  hourInput.setCustomValidity = function (message) { this.validationMessage = message; };
+  hourInput.reportValidity = function () { this.validityReported = true; };
   hourInput.options = [];
   hourInput.replaceChildren = function (...options) {
     this.options = options;
@@ -71,6 +74,7 @@ function setup({ responses, date, service = "1", selected = "", excludeId = "" }
     requests.push(params);
     const key = `${params.get("service_id")}|${params.get("date")}`;
     assert.ok(responses[key], `Respuesta no configurada: ${key}`);
+    if (responses[key].status) return { ok: false, status: responses[key].status };
     return { ok: true, json: async () => responses[key] };
   };
 
@@ -96,6 +100,23 @@ function setup({ responses, date, service = "1", selected = "", excludeId = "" }
 
 const settle = () => new Promise((resolve) => setImmediate(resolve));
 const option = (select, value) => select.options.find((item) => item.value === value);
+
+test("informa de errores de disponibilidad y permite reintentar", async () => {
+  const state = setup({
+    date: "2027-01-04",
+    responses: {
+      "1|2027-01-04": { status: 503 },
+      "1|2027-01-05": { available: ["10:00"], unavailable: [] },
+    },
+  });
+  await settle();
+  assert.equal(state.hourInput.validationMessage, "No se pudo consultar la disponibilidad.");
+  assert.equal(state.hourInput.validityReported, true);
+  state.dateInput.value = "2027-01-05";
+  await state.dateInput.events.change();
+  assert.equal(state.hourInput.validationMessage, "");
+  assert.equal(option(state.hourInput, "10:00").disabled, false);
+});
 
 test("horario habitual mantiene horas ocupadas y bloqueadas visibles", async () => {
   const { hourInput } = setup({

@@ -3,10 +3,15 @@ from datetime import datetime, time
 from django.urls import reverse
 from django.utils import timezone
 from django.utils.translation import gettext_lazy as _
-from .models import Cita, HorarioEspecial
+from .models import BloqueoHora, Cita, FechaBloqueada, HorarioEspecial
 from services.models import Servicio
 from products.models import Imagen
-from .services.availability import VALID_HOURS_CHOICES, minimum_booking_start
+from .services.availability import (
+    VALID_HOURS_CHOICES,
+    minimum_booking_start,
+    overlaps_block,
+    validate_service_duration_change,
+)
 
 
 # ------------------------------------------------------------------
@@ -83,6 +88,9 @@ class CitaForm(forms.ModelForm):
         )
         self.fields["hora"].widget.attrs["data-unavailable-label"] = _(
             "(No disponible)"
+        )
+        self.fields["hora"].widget.attrs["data-availability-error"] = _(
+            "No se pudo consultar la disponibilidad. Cambia la fecha para volver a intentarlo."
         )
         if not self.is_bound and isinstance(self.instance.hora, time):
             self.initial["hora"] = self.instance.hora.strftime("%H:%M")
@@ -171,6 +179,9 @@ class CitaAdminForm(forms.ModelForm):
         self.fields["hora"].widget.attrs["data-unavailable-label"] = _(
             "(No disponible)"
         )
+        self.fields["hora"].widget.attrs["data-availability-error"] = _(
+            "No se pudo consultar la disponibilidad. Cambia la fecha para volver a intentarlo."
+        )
         if self.instance.pk:
             self.fields["hora"].required = False
             self.fields["hora"].widget.attrs["data-exclude-cita-id"] = (
@@ -195,6 +206,67 @@ class CitaAdminForm(forms.ModelForm):
             else:
                 self.add_error("hora", _("Este campo es obligatorio."))
         return cleaned
+
+
+class FechaBloqueadaAdminForm(forms.ModelForm):
+    class Meta:
+        model = FechaBloqueada
+        fields = "__all__"
+
+    def clean_fecha(self):
+        day = self.cleaned_data["fecha"]
+        previous = FechaBloqueada.objects.filter(pk=self.instance.pk).values_list(
+            "fecha", flat=True
+        ).first()
+        if day != previous and Cita.objects.filter(fecha__date=day).exists():
+            raise forms.ValidationError(_("Esta fecha tiene reservas existentes."))
+        return day
+
+
+class BloqueoHoraAdminForm(forms.ModelForm):
+    class Meta:
+        model = BloqueoHora
+        fields = "__all__"
+
+    def clean(self):
+        cleaned = super().clean()
+        fields = ("fecha", "hora_inicio", "hora_fin")
+        if not all(cleaned.get(field) for field in fields):
+            return cleaned
+        values = tuple(cleaned[field] for field in fields)
+        previous = BloqueoHora.objects.filter(pk=self.instance.pk).values_list(
+            *fields
+        ).first()
+        if values != previous:
+            block = BloqueoHora(**dict(zip(fields, values)))
+            citas = Cita.objects.filter(fecha__date=block.fecha).select_related("servicio")
+            if any(
+                overlaps_block(cita.fecha, int(cita.servicio.duracion or 30), block)
+                for cita in citas
+            ):
+                raise forms.ValidationError(_("Este bloqueo afecta a reservas existentes."))
+        return cleaned
+
+
+class ServicioAvailabilityAdminForm(forms.ModelForm):
+    class Meta:
+        model = Servicio
+        fields = "__all__"
+
+    def clean_duracion(self):
+        minutes = self.cleaned_data["duracion"]
+        if self.instance.pk:
+            previous = Servicio.objects.filter(pk=self.instance.pk).values_list(
+                "duracion", flat=True
+            ).get()
+            if minutes != previous:
+                try:
+                    validate_service_duration_change(self.instance, minutes or 30)
+                except forms.ValidationError as error:
+                    raise forms.ValidationError(
+                        _("La duración propuesta entra en conflicto con reservas existentes.")
+                    ) from error
+        return minutes
 
 
 # Autor / Licencia: José Félix Gordo Castaño — Uso educativo, no comercial
