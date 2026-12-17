@@ -1,12 +1,12 @@
 from django import forms 
-from datetime import datetime, time, timedelta
+from datetime import datetime, time
 from django.urls import reverse
 from django.utils import timezone
 from django.utils.translation import gettext_lazy as _
 from .models import Cita, HorarioEspecial
 from services.models import Servicio
 from products.models import Imagen
-from .services.availability import VALID_HOURS_CHOICES
+from .services.availability import VALID_HOURS_CHOICES, minimum_booking_start
 
 
 # ------------------------------------------------------------------
@@ -54,6 +54,7 @@ class CitaForm(forms.ModelForm):
         fields = ["servicio", "producto", "fecha", "hora", "comentario"]
         widgets = {
             "fecha": forms.DateInput(
+                format="%Y-%m-%d",
                 attrs={"type": "date", "class": "form-control"}
             ),
             "comentario": forms.Textarea(
@@ -83,6 +84,8 @@ class CitaForm(forms.ModelForm):
         self.fields["hora"].widget.attrs["data-unavailable-label"] = _(
             "(No disponible)"
         )
+        if not self.is_bound and isinstance(self.instance.hora, time):
+            self.initial["hora"] = self.instance.hora.strftime("%H:%M")
 
     # --------------------------
     # CUSTOM VALIDATIONS
@@ -141,7 +144,7 @@ class CitaForm(forms.ModelForm):
         seleccion = timezone.make_aware(datetime.combine(dia, hora), tz)
 
         # Regla: mínimo 1 hora de antelación
-        if seleccion < timezone.now() + timedelta(hours=1):
+        if seleccion < minimum_booking_start():
             self.add_error("hora", "Debes reservar con al menos 1 hora de antelación.")
 
         return cleaned
@@ -169,9 +172,29 @@ class CitaAdminForm(forms.ModelForm):
             "(No disponible)"
         )
         if self.instance.pk:
+            self.fields["hora"].required = False
             self.fields["hora"].widget.attrs["data-exclude-cita-id"] = (
                 self.instance.pk
             )
+        if not self.is_bound and isinstance(self.instance.hora, time):
+            self.initial["hora"] = self.instance.hora.strftime("%H:%M")
+
+    def clean(self):
+        cleaned = super().clean()
+        if self.instance.pk and not cleaned.get("hora"):
+            fecha = cleaned.get("fecha")
+            servicio = cleaned.get("servicio")
+            if (
+                fecha
+                and servicio
+                and timezone.localtime(fecha).date()
+                == timezone.localtime(self.instance.fecha).date()
+                and servicio.pk == self.instance.servicio_id
+            ):
+                cleaned["hora"] = self.instance.hora
+            else:
+                self.add_error("hora", _("Este campo es obligatorio."))
+        return cleaned
 
 
 # Autor / Licencia: José Félix Gordo Castaño — Uso educativo, no comercial

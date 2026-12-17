@@ -56,15 +56,19 @@ def _candidate_times(windows):
 
 
 def get_start_hours_for_date(day, service_minutes):
+    return _get_start_hours_for_windows(get_schedule_windows(day), service_minutes)
+
+
+def _get_start_hours_for_windows(windows, service_minutes):
     duration = timedelta(minutes=service_minutes)
     day_anchor = date(2000, 1, 1)
     result = []
-    for candidate in _candidate_times(get_schedule_windows(day)):
+    for candidate in _candidate_times(windows):
         start = datetime.combine(day_anchor, candidate)
         if any(
             datetime.combine(day_anchor, opening) <= start
             and start + duration <= datetime.combine(day_anchor, closing)
-            for opening, closing in get_schedule_windows(day)
+            for opening, closing in windows
         ):
             result.append(candidate.strftime("%H:%M"))
     return result
@@ -143,7 +147,8 @@ def overlaps_block(start_dt, minutes, bloqueo):
 def _is_in_schedule(day, start_time, service_minutes, windows=None):
     if start_time.minute % 30 or start_time.second or start_time.microsecond:
         return False
-    windows = windows or get_schedule_windows(day)
+    if windows is None:
+        windows = get_schedule_windows(day)
     anchor = date(2000, 1, 1)
     start = datetime.combine(anchor, start_time)
     end = start + timedelta(minutes=service_minutes)
@@ -155,19 +160,36 @@ def _is_in_schedule(day, start_time, service_minutes, windows=None):
 
 
 def get_schedule_conflicts(*, day, windows=None, exclude_cita_id=None, use_special=True):
+    check_blocks = windows is None and not use_special
     if windows is None:
-        windows = get_schedule_windows(day) if use_special else STANDARD_WINDOWS
+        windows = (
+            get_schedule_windows(day) if use_special
+            else (() if day.weekday() >= 5 else STANDARD_WINDOWS)
+        )
     citas = Cita.objects.filter(fecha__date=day).select_related("servicio")
     if exclude_cita_id:
         citas = citas.exclude(pk=exclude_cita_id)
+    blocked_date = check_blocks and FechaBloqueada.objects.filter(fecha=day).exists()
+    blocks = list(BloqueoHora.objects.filter(fecha=day)) if check_blocks else []
     return [
         cita
         for cita in citas
-        if not _is_in_schedule(
-            day,
-            cita.hora,
-            int(getattr(cita.servicio, "duracion", 30) or 30),
-            windows,
+        if (
+            blocked_date
+            or not _is_in_schedule(
+                day,
+                cita.hora,
+                int(getattr(cita.servicio, "duracion", 30) or 30),
+                windows,
+            )
+            or any(
+                overlaps_block(
+                    cita.fecha,
+                    int(getattr(cita.servicio, "duracion", 30) or 30),
+                    block,
+                )
+                for block in blocks
+            )
         )
     ]
 
@@ -230,50 +252,67 @@ def validate_datetime_for_booking(
 def get_available_start_hours_for_date(
     *, day, service_minutes, exclude_cita_id=None
 ):
+    available, _ = get_booking_availability_for_date(
+        day=day, service_minutes=service_minutes, exclude_cita_id=exclude_cita_id
+    )
+    return available
+
+
+def minimum_booking_start():
+    return timezone.now() + timedelta(hours=1)
+
+
+def get_booking_availability_for_date(
+    *, day, service_minutes, exclude_cita_id=None, earliest_start=None
+):
+    special = HorarioEspecial.objects.filter(fecha=day).first()
+    windows = (
+        ((special.hora_apertura, special.hora_cierre),)
+        if special else STANDARD_WINDOWS
+    )
+    candidates = _get_start_hours_for_windows(windows, service_minutes)
     if (
         FechaBloqueada.objects.filter(fecha=day).exists()
-        or (day.weekday() >= 5 and not HorarioEspecial.objects.filter(fecha=day).exists())
+        or (day.weekday() >= 5 and not special)
     ):
-        return []
+        return [], candidates
 
-    candidates = get_start_hours_for_date(day, service_minutes)
     citas = Cita.objects.filter(fecha__date=day).select_related("servicio")
     if exclude_cita_id:
         citas = citas.exclude(id=exclude_cita_id)
     citas = list(citas)
     bloqueos = list(BloqueoHora.objects.filter(fecha=day))
     available = []
+    unavailable = []
 
     for value in candidates:
         _, _, start = normalize_booking_datetime(fecha=day, hora=value)
-        if any(overlaps_block(start, service_minutes, block) for block in bloqueos):
-            continue
-        if any(
-            overlaps(
-                cita.fecha,
-                int(getattr(cita.servicio, "duracion", 30) or 30),
-                start,
-                service_minutes,
+        if (
+            (earliest_start is not None and start < earliest_start)
+            or any(overlaps_block(start, service_minutes, block) for block in bloqueos)
+            or any(
+                overlaps(
+                    cita.fecha,
+                    int(getattr(cita.servicio, "duracion", 30) or 30),
+                    start,
+                    service_minutes,
+                )
+                for cita in citas
             )
-            for cita in citas
         ):
-            continue
-        available.append(value)
-    return available
+            unavailable.append(value)
+        else:
+            available.append(value)
+    return available, unavailable
 
 
 def get_unavailable_start_hours_for_date(
     *, day, service_minutes, exclude_cita_id=None
 ):
-    candidates = get_start_hours_for_date(day, service_minutes)
-    available = set(
-        get_available_start_hours_for_date(
-            day=day,
-            service_minutes=service_minutes,
-            exclude_cita_id=exclude_cita_id,
-        )
+    _, unavailable = get_booking_availability_for_date(
+        day=day, service_minutes=service_minutes, exclude_cita_id=exclude_cita_id
     )
-    return [value for value in candidates if value not in available]
+    return unavailable
 
 
 def build_unavailable_hours_by_date(

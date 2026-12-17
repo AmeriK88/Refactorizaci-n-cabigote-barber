@@ -3,18 +3,23 @@ import json
 from unittest.mock import patch
 
 from django.contrib.auth import get_user_model
+from django.contrib.auth.models import Permission
+from django.contrib.messages import get_messages
 from django.core.exceptions import ValidationError
 from django.db import IntegrityError, transaction
 from django.test import RequestFactory, TestCase
 from django.urls import reverse
 from django.utils import timezone
+from django.utils.translation import override as override_language
 
 from services.models import Servicio
 
 from .models import Cita, BloqueoHora, FechaBloqueada, HorarioEspecial
+from .forms import CitaAdminForm, CitaForm
 from .services.availability import (
     STANDARD_WINDOWS,
     get_available_start_hours_for_date,
+    get_booking_availability_for_date,
     get_start_hours_for_date,
     validate_datetime_for_booking,
 )
@@ -285,6 +290,79 @@ class AvailabilityPriorityTests(TestCase):
         self.assertIn("10:30", data["unavailable"])
         self.assertIn("11:00", data["unavailable"])
 
+    def test_endpoint_rejects_excluding_another_users_booking(self):
+        other = get_user_model().objects.create_user("other")
+        cita = Cita.objects.create(
+            usuario=other,
+            servicio=self.service,
+            fecha=timezone.make_aware(datetime.combine(self.day, time(10))),
+            hora=time(10),
+        )
+        self.client.force_login(self.user)
+        url = reverse("appointments:availability_for_date")
+        params = {
+            "service_id": self.service.pk,
+            "date": self.day.isoformat(),
+            "exclude_cita_id": cita.pk,
+        }
+        self.assertEqual(self.client.get(url, params).status_code, 404)
+        self.user.user_permissions.add(Permission.objects.get(codename="change_cita"))
+        self.assertEqual(self.client.get(url, params).status_code, 404)
+        self.user.is_staff = True
+        self.user.save()
+        response = self.client.get(url, params)
+        self.assertEqual(response.status_code, 200)
+        self.assertIn("10:00", response.json()["available"])
+
+    def test_endpoint_disables_past_and_short_notice_in_canary_timezone(self):
+        day = date(2027, 7, 5)
+        with timezone.override("Atlantic/Canary"):
+            now = timezone.make_aware(datetime.combine(day, time(9, 0)))
+            request = RequestFactory().get(
+                "/availability/",
+                {"service_id": self.service.pk, "date": day.isoformat()},
+            )
+            request.user = self.user
+            with patch("appointments.services.availability.timezone.now", return_value=now):
+                data = json.loads(availability_for_date(request).content)
+            self.assertIn("09:00", data["unavailable"])
+            self.assertIn("09:30", data["unavailable"])
+            self.assertIn("10:00", data["available"])
+            self.assertEqual(data["refresh_in_ms"], 1)
+            with patch(
+                "appointments.services.availability.timezone.now",
+                return_value=now + timedelta(seconds=1),
+            ):
+                data = json.loads(availability_for_date(request).content)
+            self.assertIn("10:00", data["unavailable"])
+            self.assertIn("10:30", data["available"])
+
+    def test_endpoint_uses_one_schedule_snapshot(self):
+        request = RequestFactory().get(
+            "/availability/",
+            {"service_id": self.service.pk, "date": self.day.isoformat()},
+        )
+        request.user = self.user
+        with self.assertNumQueries(5):
+            response = availability_for_date(request)
+        self.assertEqual(response.status_code, 200)
+
+    def test_availability_query_count_for_single_existing_booking(self):
+        self.service.duracion = 30
+        self.service.save()
+        Cita.objects.create(
+            usuario=self.user,
+            servicio=self.service,
+            fecha=timezone.make_aware(datetime.combine(self.day, time(10))),
+            hora=time(10),
+        )
+        with self.assertNumQueries(4):
+            available, unavailable = get_booking_availability_for_date(
+                day=self.day, service_minutes=30
+            )
+        self.assertIn("10:00", unavailable)
+        self.assertIn("10:30", available)
+
     def test_two_competing_public_posts_leave_only_one_booking(self):
         self.client.force_login(self.user)
         HorarioEspecial.objects.create(
@@ -379,6 +457,113 @@ class BookingFlowTests(TestCase):
         self.assertEqual(response.status_code, 200)
         self.assertEqual(response.json()["available"][-1], "15:00")
 
+    def test_edit_forms_render_iso_date_and_selected_initial_hour(self):
+        cita = Cita.objects.create(
+            usuario=self.user,
+            servicio=self.service,
+            fecha=timezone.make_aware(datetime.combine(self.day, time(10))),
+            hora=time(10),
+        )
+        with override_language("es"):
+            public = CitaForm(instance=cita)
+            admin = CitaAdminForm(instance=cita)
+            self.assertIn(f'value="{self.day.isoformat()}"', str(public["fecha"]))
+            for form in (public, admin):
+                self.assertIn('value="10:00" selected', str(form["hora"]))
+            response = self.client.get(
+                reverse("appointments:editar_cita", args=[cita.pk])
+            )
+            self.assertContains(response, f'value="{self.day.isoformat()}"')
+            self.assertContains(response, 'value="10:00" selected')
+
+    def test_public_model_form_preserves_datetime_for_unrelated_edit(self):
+        start = timezone.make_aware(datetime.combine(self.day, time(10)))
+        cita = Cita.objects.create(
+            usuario=self.user, servicio=self.service, fecha=start, hora=time(10)
+        )
+        form = CitaForm(
+            {
+                "servicio": self.service.pk,
+                "fecha": self.day.isoformat(),
+                "hora": "10:00",
+                "comentario": "Actualizado",
+            },
+            instance=cita,
+        )
+        self.assertTrue(form.is_valid(), form.errors)
+        form.save()
+        cita.refresh_from_db()
+        self.assertEqual(cita.fecha, start)
+
+
+class ExistingAppointmentValidationTests(TestCase):
+    def setUp(self):
+        self.user = get_user_model().objects.create_user("existing")
+        self.service = Servicio.objects.create(
+            nombre="Corte", descripcion="", precio=15, duracion=30
+        )
+        self.day = date(2020, 1, 6)
+        self.start = timezone.make_aware(datetime.combine(self.day, time(10)))
+        self.cita = Cita.objects.create(
+            usuario=self.user, servicio=self.service, fecha=self.start, hora=time(10)
+        )
+
+    def test_unrelated_edit_preserves_past_datetime_but_changes_are_validated(self):
+        self.cita.comentario = "Actualizado"
+        self.cita.full_clean()
+        self.cita.save()
+        self.cita.refresh_from_db()
+        self.assertEqual(self.cita.fecha, self.start)
+        self.cita.hora = time(10, 30)
+        with self.assertRaises(ValidationError):
+            self.cita.full_clean()
+        self.cita.hora = time(10)
+        self.cita.servicio = Servicio.objects.create(
+            nombre="Otro", descripcion="", precio=20, duracion=30
+        )
+        with self.assertRaises(ValidationError):
+            self.cita.full_clean()
+
+    def test_unrelated_edit_with_less_than_one_hour_is_allowed(self):
+        now = self.start - timedelta(minutes=30)
+        self.cita.comentario = "Actualizado"
+        with patch("appointments.services.availability.timezone.now", return_value=now):
+            self.cita.full_clean()
+            self.cita.hora = time(9, 30)
+            with self.assertRaises(ValidationError):
+                self.cita.full_clean()
+
+    def test_missing_disabled_hour_is_preserved_only_for_unchanged_admin_schedule(self):
+        payload = {
+            "usuario": self.user.pk,
+            "servicio": self.service.pk,
+            "fecha": self.start.strftime("%Y-%m-%d %H:%M"),
+            "comentario": "Actualizado",
+        }
+        form = CitaAdminForm(payload, instance=self.cita)
+        self.assertTrue(form.is_valid(), form.errors)
+        form.save()
+        self.cita.refresh_from_db()
+        self.assertEqual(self.cita.fecha, self.start)
+        self.assertEqual(self.cita.comentario, "Actualizado")
+        payload["fecha"] = "2020-01-07 10:00"
+        form = CitaAdminForm(payload, instance=self.cita)
+        self.assertFalse(form.is_valid())
+        self.assertIn("hora", form.errors)
+
+    def test_public_form_still_rejects_past_unchanged_booking(self):
+        form = CitaForm(
+            {
+                "servicio": self.service.pk,
+                "fecha": self.day.isoformat(),
+                "hora": "10:00",
+                "comentario": "Actualizado",
+            },
+            instance=self.cita,
+        )
+        self.assertFalse(form.is_valid())
+        self.assertIn("fecha", form.errors)
+
 
 class AdminSpecialScheduleTests(TestCase):
     def setUp(self):
@@ -438,6 +623,22 @@ class AdminSpecialScheduleTests(TestCase):
         self.assertContains(response, "no está dentro del horario aplicable")
         cita.refresh_from_db()
         self.assertEqual(cita.hora, time(15, 30))
+
+    def test_admin_can_edit_comment_on_past_booking_with_disabled_hour(self):
+        self.day = date(2020, 1, 6)
+        cita = self.create_appointment(time(10))
+        original_fecha = cita.fecha
+        url = reverse("admin:appointments_cita_change", args=[cita.pk])
+        response = self.client.get(url)
+        self.assertContains(response, 'value="10:00" selected')
+        payload = self.admin_cita_payload("10:00")
+        payload.pop("hora")
+        payload["comentario"] = "Actualizado"
+        response = self.client.post(url, payload)
+        self.assertEqual(response.status_code, 302)
+        cita.refresh_from_db()
+        self.assertEqual(cita.fecha, original_fecha)
+        self.assertEqual(cita.comentario, "Actualizado")
 
     def test_admin_rejects_creating_a_conflicting_special_schedule(self):
         self.create_appointment(time(8))
@@ -530,3 +731,84 @@ class AdminSpecialScheduleTests(TestCase):
         self.assertEqual(response.status_code, 200)
         self.assertContains(response, "quedarían fuera del horario habitual")
         self.assertTrue(HorarioEspecial.objects.filter(pk=special.pk).exists())
+
+    def test_weekend_schedule_with_booking_cannot_be_deleted_or_moved(self):
+        self.day += timedelta(days=(5 - self.day.weekday()) % 7)
+        special = HorarioEspecial.objects.create(
+            fecha=self.day, hora_apertura=time(8), hora_cierre=time(16)
+        )
+        self.create_appointment(time(10))
+        response = self.client.post(
+            reverse("admin:appointments_horarioespecial_delete", args=[special.pk]),
+            {"post": "yes"},
+            follow=True,
+        )
+        self.assertContains(response, "quedarían fuera del horario habitual")
+        response = self.client.post(
+            reverse("admin:appointments_horarioespecial_change", args=[special.pk]),
+            {
+                "fecha": (self.day + timedelta(days=2)).isoformat(),
+                "hora_apertura": "08:00",
+                "hora_cierre": "16:00",
+                "razon": "",
+            },
+        )
+        self.assertContains(response, "No se puede cambiar la fecha")
+        special.refresh_from_db()
+        self.assertEqual(special.fecha, self.day)
+
+    def test_removal_checks_blocked_day_and_hour(self):
+        special = HorarioEspecial.objects.create(
+            fecha=self.day, hora_apertura=time(8), hora_cierre=time(16)
+        )
+        self.create_appointment(time(10))
+        block = BloqueoHora.objects.create(
+            fecha=self.day, hora_inicio=time(10), hora_fin=time(10, 30)
+        )
+        url = reverse("admin:appointments_horarioespecial_delete", args=[special.pk])
+        response = self.client.post(url, {"post": "yes"}, follow=True)
+        self.assertContains(response, "quedarían fuera del horario habitual")
+        block.delete()
+        FechaBloqueada.objects.create(fecha=self.day)
+        response = self.client.post(url, {"post": "yes"}, follow=True)
+        self.assertContains(response, "quedarían fuera del horario habitual")
+        self.assertTrue(HorarioEspecial.objects.filter(pk=special.pk).exists())
+
+    def test_bulk_delete_rejection_has_no_success_message(self):
+        special = HorarioEspecial.objects.create(
+            fecha=self.day, hora_apertura=time(8), hora_cierre=time(16)
+        )
+        self.create_appointment(time(8))
+        other = HorarioEspecial.objects.create(
+            fecha=self.day + timedelta(days=1),
+            hora_apertura=time(8),
+            hora_cierre=time(16),
+        )
+        response = self.client.post(
+            reverse("admin:appointments_horarioespecial_changelist"),
+            {
+                "action": "delete_selected",
+                "_selected_action": [special.pk, other.pk],
+                "post": "yes",
+            },
+            follow=True,
+        )
+        self.assertTrue(HorarioEspecial.objects.filter(pk=special.pk).exists())
+        self.assertTrue(HorarioEspecial.objects.filter(pk=other.pk).exists())
+        messages = list(get_messages(response.wsgi_request))
+        self.assertTrue(any("No se eliminaron" in str(message) for message in messages))
+        self.assertFalse(any(message.level_tag == "success" for message in messages))
+
+    def test_bulk_delete_without_conflicts_reports_success(self):
+        special = HorarioEspecial.objects.create(
+            fecha=self.day, hora_apertura=time(8), hora_cierre=time(16)
+        )
+        response = self.client.post(
+            reverse("admin:appointments_horarioespecial_changelist"),
+            {"action": "delete_selected", "_selected_action": [special.pk], "post": "yes"},
+            follow=True,
+        )
+        self.assertFalse(HorarioEspecial.objects.filter(pk=special.pk).exists())
+        self.assertTrue(
+            any(message.level_tag == "success" for message in get_messages(response.wsgi_request))
+        )

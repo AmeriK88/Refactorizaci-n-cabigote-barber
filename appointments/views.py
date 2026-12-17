@@ -10,6 +10,7 @@ from django.utils import timezone
 from django.utils.dateparse import parse_date
 from django.views.decorators.http import require_GET
 from datetime import timedelta, timezone as dt_timezone
+from math import ceil
 from uuid import uuid4
 
 from core.decorators import handle_exceptions
@@ -20,10 +21,10 @@ from .models import Cita
 from .services.forms import apply_validation_error_to_form
 from .services.availability import (
     build_calendar_constraints,
-    get_available_start_hours_for_date,
+    get_booking_availability_for_date,
+    minimum_booking_start,
     normalize_booking_datetime,
     validate_datetime_for_booking,
-    get_unavailable_start_hours_for_date,
 )
 from .services.notifications import (
     notify_booking_created,
@@ -336,18 +337,33 @@ def availability_for_date(request):
 
     exclude_cita_id = request.GET.get("exclude_cita_id")
     exclude_cita_id = int(exclude_cita_id) if exclude_cita_id and exclude_cita_id.isdigit() else None
+    if exclude_cita_id:
+        citas = Cita.objects.all()
+        if not (
+            request.user.is_staff
+            and request.user.has_perm("appointments.change_cita")
+        ):
+            citas = citas.filter(usuario=request.user)
+        get_object_or_404(citas, pk=exclude_cita_id)
 
-    unavailable = get_unavailable_start_hours_for_date(
+    earliest_start = minimum_booking_start()
+    available, unavailable = get_booking_availability_for_date(
         day=day,
         service_minutes=service_minutes,
         exclude_cita_id=exclude_cita_id,
+        earliest_start=earliest_start,
     )
-    available = get_available_start_hours_for_date(
-        day=day,
-        service_minutes=service_minutes,
-        exclude_cita_id=exclude_cita_id,
-    )
-    return JsonResponse({"available": available, "unavailable": unavailable})
+    refresh_in_ms = None
+    if available:
+        _, _, next_start = normalize_booking_datetime(fecha=day, hora=available[0])
+        refresh_in_ms = max(
+            1, ceil((next_start - earliest_start).total_seconds() * 1000) + 1
+        )
+    return JsonResponse({
+        "available": available,
+        "unavailable": unavailable,
+        "refresh_in_ms": refresh_in_ms,
+    })
 
 
 @login_required

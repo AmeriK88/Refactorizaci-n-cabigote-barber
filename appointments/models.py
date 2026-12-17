@@ -24,6 +24,7 @@ class Cita(models.Model):
             return
 
         from .services.availability import (
+            minimum_booking_start,
             normalize_booking_datetime,
             validate_datetime_for_booking,
         )
@@ -32,6 +33,24 @@ class Cita(models.Model):
             fecha=self.fecha,
             hora=self.hora,
         )
+        if self.pk and not self._state.adding:
+            previous = (
+                type(self).objects.using(self._state.db)
+                .filter(pk=self.pk)
+                .values("fecha", "hora", "servicio_id")
+                .first()
+            )
+            if previous:
+                previous_day = timezone.localtime(previous["fecha"]).date()
+                if (
+                    fecha == previous_day
+                    and hora == previous["hora"]
+                    and self.servicio_id == previous["servicio_id"]
+                ):
+                    self.fecha = previous["fecha"]
+                    self.hora = previous["hora"]
+                    return
+
         validate_datetime_for_booking(
             fecha=fecha,
             hora=hora,
@@ -39,7 +58,7 @@ class Cita(models.Model):
             service_minutes=int(getattr(self.servicio, "duracion", 30) or 30),
             exclude_cita_id=self.pk,
         )
-        if fecha_hora < timezone.now() + timezone.timedelta(hours=1):
+        if fecha_hora < minimum_booking_start():
             raise ValidationError(
                 {"hora": "Debes reservar con al menos 1 hora de antelación."}
             )

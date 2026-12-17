@@ -12,7 +12,6 @@ document.addEventListener("DOMContentLoaded", () => {
     hourInput.dataset.availabilityUrl;
   const excludeId =
     window.EXCLUDE_CITA_ID || hourInput.dataset.excludeCitaId;
-  const cache = new Map();
   const placeholder = new Option("Seleccione una hora", "");
   const unavailableLabel = hourInput.dataset.unavailableLabel;
   if (!unavailableLabel) {
@@ -28,9 +27,6 @@ document.addEventListener("DOMContentLoaded", () => {
 
   const fetchAvailability = async (serviceId, day) => {
     if (!availabilityUrl || !serviceId || !day) return null;
-    const key = `${serviceId}|${day}|${excludeId || ""}`;
-    if (cache.has(key)) return cache.get(key);
-
     const params = new URLSearchParams({ service_id: serviceId, date: day });
     if (excludeId) params.set("exclude_cita_id", String(excludeId));
 
@@ -42,11 +38,10 @@ document.addEventListener("DOMContentLoaded", () => {
     if (!Array.isArray(data.available) || !Array.isArray(data.unavailable)) {
       throw new Error("Respuesta de disponibilidad inválida");
     }
-    cache.set(key, data);
     return data;
   };
 
-  const renderHours = (availability, selected) => {
+  const renderHours = (availability, selected, preserveUnavailableSelection = false) => {
     hourInput.replaceChildren(placeholder.cloneNode(true));
     const unavailable = new Set(availability.unavailable);
     const hours = [...new Set([...availability.available, ...unavailable])].sort();
@@ -55,14 +50,19 @@ document.addEventListener("DOMContentLoaded", () => {
       const label = disabled ? `${value} ${unavailableLabel}` : value;
       const option = new Option(label, value);
       option.disabled = disabled;
-      option.selected = !disabled && value === selected;
+      option.selected = value === selected && (!disabled || preserveUnavailableSelection);
       hourInput.add(option);
     });
   };
 
   let requestSerial = 0;
-  const updateHours = async () => {
+  let refreshTimer = null;
+  const updateHours = async (preserveUnavailableSelection = false) => {
     const serial = ++requestSerial;
+    if (refreshTimer !== null) {
+      clearTimeout(refreshTimer);
+      refreshTimer = null;
+    }
     const day = normalizeDate(dateInput.value);
     const serviceId = serviceInput.value;
     if (!day || !serviceId) {
@@ -74,7 +74,13 @@ document.addEventListener("DOMContentLoaded", () => {
     try {
       const availability = await fetchAvailability(serviceId, day);
       if (serial !== requestSerial || availability === null) return;
-      renderHours(availability, selected);
+      renderHours(availability, selected, preserveUnavailableSelection);
+      if (Number.isFinite(availability.refresh_in_ms) && availability.refresh_in_ms > 0) {
+        refreshTimer = setTimeout(
+          () => updateHours(true),
+          Math.min(availability.refresh_in_ms, 2147483647)
+        );
+      }
     } catch (error) {
       if (serial !== requestSerial) return;
       console.error("No se pudo cargar la disponibilidad", error);
@@ -82,7 +88,7 @@ document.addEventListener("DOMContentLoaded", () => {
     }
   };
 
-  dateInput.addEventListener("change", updateHours);
-  serviceInput.addEventListener("change", updateHours);
-  updateHours();
+  dateInput.addEventListener("change", () => updateHours());
+  serviceInput.addEventListener("change", () => updateHours());
+  updateHours(true);
 });

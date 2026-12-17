@@ -50,6 +50,7 @@ function setup({ responses, date, service = "1", selected = "", excludeId = "" }
   };
 
   const requests = [];
+  const timers = [];
   let onReady;
   const document = {
     querySelector(selector) {
@@ -80,9 +81,17 @@ function setup({ responses, date, service = "1", selected = "", excludeId = "" }
     URLSearchParams,
     fetch,
     console,
+    setTimeout(handler, delay) {
+      const timer = { handler, delay, cancelled: false };
+      timers.push(timer);
+      return timer;
+    },
+    clearTimeout(timer) {
+      timer.cancelled = true;
+    },
   });
   onReady();
-  return { dateInput, serviceInput, hourInput, requests };
+  return { dateInput, serviceInput, hourInput, requests, timers };
 }
 
 const settle = () => new Promise((resolve) => setImmediate(resolve));
@@ -162,4 +171,46 @@ test("una fecha bloqueada muestra sus horas deshabilitadas", async () => {
   await settle();
   assert.equal(option(hourInput, "08:30").disabled, true);
   assert.equal(option(hourInput, "09:00").textContent, "09:00 (No disponible)");
+});
+
+test("mantiene visible la hora inicial deshabilitada y consulta de nuevo al cambiar", async () => {
+  const state = setup({
+    date: "2027-01-07",
+    selected: "09:00",
+    excludeId: "42",
+    responses: {
+      "1|2027-01-07": {
+        available: ["10:00"],
+        unavailable: ["09:00", "09:30"],
+      },
+    },
+  });
+  await settle();
+  assert.equal(option(state.hourInput, "09:00").disabled, true);
+  assert.equal(option(state.hourInput, "09:00").textContent, "09:00 (No disponible)");
+  assert.equal(state.hourInput.value, "09:00");
+  await state.dateInput.events.change();
+  assert.equal(state.requests.length, 2);
+  assert.equal(state.hourInput.value, "");
+});
+
+test("actualiza la disponibilidad al alcanzar el límite indicado por el servidor", async () => {
+  const response = {
+    available: ["10:00", "10:30"],
+    unavailable: ["09:30"],
+    refresh_in_ms: 1500,
+  };
+  const state = setup({
+    date: "2027-01-07",
+    responses: { "1|2027-01-07": response },
+  });
+  await settle();
+  assert.equal(state.timers[0].delay, 1500);
+  response.available = ["10:30"];
+  response.unavailable = ["09:30", "10:00"];
+  response.refresh_in_ms = null;
+  await state.timers[0].handler();
+  assert.equal(state.requests.length, 2);
+  assert.equal(option(state.hourInput, "10:00").disabled, true);
+  assert.equal(option(state.hourInput, "10:00").textContent, "10:00 (No disponible)");
 });

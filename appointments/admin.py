@@ -12,6 +12,7 @@ Includes:
 from datetime import timedelta
 
 from django.contrib import admin, messages
+from django.contrib.admin.actions import delete_selected
 from django.core.exceptions import PermissionDenied
 from django.db.models.functions import ExtractYear
 from django.http import JsonResponse
@@ -287,6 +288,30 @@ class HorarioEspecialAdmin(admin.ModelAdmin):
     list_filter = ("fecha",)
     search_fields = ("fecha", "razon")
     ordering = ("fecha",)
+
+    def get_actions(self, request):
+        actions = super().get_actions(request)
+        if "delete_selected" in actions:
+            _, name, description = actions["delete_selected"]
+            actions[name] = (type(self).delete_selected_checked, name, description)
+        return actions
+
+    def delete_selected_checked(self, request, queryset):
+        if request.POST.get("post"):
+            protected = [
+                obj.fecha.isoformat()
+                for obj in queryset
+                if self._conflicts_after_delete(obj)
+            ]
+            if protected:
+                self.message_user(
+                    request,
+                    "No se eliminaron horarios porque las siguientes fechas tienen "
+                    f"reservas en conflicto: {', '.join(protected)}.",
+                    level=messages.ERROR,
+                )
+                return None
+        return delete_selected(self, request, queryset)
 
     def _conflicts_after_delete(self, obj):
         from .services.availability import get_schedule_conflicts
