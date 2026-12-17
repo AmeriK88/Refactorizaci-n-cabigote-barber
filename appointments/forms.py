@@ -1,7 +1,9 @@
 from django import forms 
 from datetime import datetime, time, timedelta
+from django.urls import reverse
 from django.utils import timezone
-from .models import Cita
+from django.utils.translation import gettext_lazy as _
+from .models import Cita, HorarioEspecial
 from services.models import Servicio
 from products.models import Imagen
 from .services.availability import VALID_HOURS_CHOICES
@@ -75,6 +77,12 @@ class CitaForm(forms.ModelForm):
             widget.attrs["class"] = f"{widget.attrs.get('class', '')} {base}".strip()
             if not isinstance(widget, forms.Select):
                 widget.attrs.setdefault("placeholder", field.label)
+        self.fields["fecha"].widget.attrs["data-availability-url"] = reverse(
+            "appointments:availability_for_date"
+        )
+        self.fields["hora"].widget.attrs["data-unavailable-label"] = _(
+            "(No disponible)"
+        )
 
     # --------------------------
     # CUSTOM VALIDATIONS
@@ -84,7 +92,10 @@ class CitaForm(forms.ModelForm):
         raw = self.cleaned_data["fecha"]  
         dia = raw.date() if isinstance(raw, datetime) else raw
 
-        if dia.weekday() >= 5:
+        if (
+            dia.weekday() >= 5
+            and not HorarioEspecial.objects.filter(fecha=dia).exists()
+        ):
             raise forms.ValidationError("¡El finde no curro mi niño!")
         if dia < timezone.localdate():
             raise forms.ValidationError("La fecha ya pasó puntal.")
@@ -101,7 +112,6 @@ class CitaForm(forms.ModelForm):
             else datetime.strptime(hora_raw, "%H:%M").time()
         )
 
-        # Valida dinámicamente contra las opciones definidas en HORA_CHOICES
         opciones_str = [h for h, _ in self.HORA_CHOICES if h]  # sin el placeholder ""
         opciones_time = [datetime.strptime(h, "%H:%M").time() for h in opciones_str]
 
@@ -135,6 +145,33 @@ class CitaForm(forms.ModelForm):
             self.add_error("hora", "Debes reservar con al menos 1 hora de antelación.")
 
         return cleaned
+
+
+class CitaAdminForm(forms.ModelForm):
+    hora = forms.ChoiceField(
+        choices=CitaForm.HORA_CHOICES,
+        label="Hora",
+    )
+
+    class Meta:
+        model = Cita
+        fields = "__all__"
+
+    class Media:
+        js = ("appointments/js/availability.js",)
+
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        self.fields["hora"].widget.attrs["data-availability-url"] = reverse(
+            "appointments:availability_for_date"
+        )
+        self.fields["hora"].widget.attrs["data-unavailable-label"] = _(
+            "(No disponible)"
+        )
+        if self.instance.pk:
+            self.fields["hora"].widget.attrs["data-exclude-cita-id"] = (
+                self.instance.pk
+            )
 
 
 # Autor / Licencia: José Félix Gordo Castaño — Uso educativo, no comercial

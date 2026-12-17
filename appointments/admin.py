@@ -11,7 +11,7 @@ Includes:
 
 from datetime import timedelta
 
-from django.contrib import admin
+from django.contrib import admin, messages
 from django.core.exceptions import PermissionDenied
 from django.db.models.functions import ExtractYear
 from django.http import JsonResponse
@@ -20,7 +20,8 @@ from django.urls import path, reverse
 from django.utils import timezone
 from django.utils.html import format_html
 
-from .models import BloqueoHora, Cita, FechaBloqueada
+from .forms import CitaAdminForm
+from .models import BloqueoHora, Cita, FechaBloqueada, HorarioEspecial
 from .services.admin_stats import (
     count_appointments_by_month,
     render_monthly_chart_png_base64,
@@ -110,6 +111,7 @@ class YearFilter(admin.SimpleListFilter):
 class CitaAdmin(admin.ModelAdmin):
     """Appointment management + stats chart (clean admin)."""
 
+    form = CitaAdminForm
     list_display = (
         "usuario",
         "servicio",
@@ -277,3 +279,56 @@ class BloqueoHoraAdmin(admin.ModelAdmin):
     list_display = ("fecha", "hora_inicio", "hora_fin", "razon")
     list_filter = ("fecha",)
     search_fields = ("fecha", "razon")
+
+
+@admin.register(HorarioEspecial)
+class HorarioEspecialAdmin(admin.ModelAdmin):
+    list_display = ("fecha", "hora_apertura", "hora_cierre", "razon")
+    list_filter = ("fecha",)
+    search_fields = ("fecha", "razon")
+    ordering = ("fecha",)
+
+    def _conflicts_after_delete(self, obj):
+        from .services.availability import get_schedule_conflicts
+
+        return get_schedule_conflicts(day=obj.fecha, use_special=False)
+
+    def delete_model(self, request, obj):
+        conflicts = self._conflicts_after_delete(obj)
+        if conflicts:
+            self.message_user(
+                request,
+                "No se puede eliminar el horario especial: "
+                f"{len(conflicts)} reserva(s) quedarían fuera del horario habitual.",
+                level=messages.ERROR,
+            )
+            return
+        super().delete_model(request, obj)
+
+    def delete_view(self, request, object_id, extra_context=None):
+        obj = self.get_object(request, object_id)
+        if obj and request.method == "POST" and self._conflicts_after_delete(obj):
+            conflicts = self._conflicts_after_delete(obj)
+            self.message_user(
+                request,
+                "No se puede eliminar el horario especial: "
+                f"{len(conflicts)} reserva(s) quedarían fuera del horario habitual.",
+                level=messages.ERROR,
+            )
+            return redirect("admin:appointments_horarioespecial_changelist")
+        return super().delete_view(request, object_id, extra_context)
+
+    def delete_queryset(self, request, queryset):
+        protected = []
+        for obj in queryset:
+            if self._conflicts_after_delete(obj):
+                protected.append(obj.fecha.isoformat())
+        if protected:
+            self.message_user(
+                request,
+                "No se eliminaron horarios porque las siguientes fechas tienen "
+                f"reservas en conflicto: {', '.join(protected)}.",
+                level=messages.ERROR,
+            )
+            return
+        super().delete_queryset(request, queryset)

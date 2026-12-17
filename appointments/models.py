@@ -1,4 +1,5 @@
 from django.db import models
+from django.core.exceptions import ValidationError
 from django.contrib.auth.models import User
 from django.utils import timezone
 from services.models import Servicio
@@ -16,6 +17,34 @@ class Cita(models.Model):
 
     def __str__(self):
         return f'Cita para {self.usuario} el {self.fecha.date()} a las {self.hora}'
+
+    def clean(self):
+        super().clean()
+        if not self.fecha or not self.hora or not self.servicio_id:
+            return
+
+        from .services.availability import (
+            normalize_booking_datetime,
+            validate_datetime_for_booking,
+        )
+
+        fecha, hora, fecha_hora = normalize_booking_datetime(
+            fecha=self.fecha,
+            hora=self.hora,
+        )
+        validate_datetime_for_booking(
+            fecha=fecha,
+            hora=hora,
+            fecha_hora=fecha_hora,
+            service_minutes=int(getattr(self.servicio, "duracion", 30) or 30),
+            exclude_cita_id=self.pk,
+        )
+        if fecha_hora < timezone.now() + timezone.timedelta(hours=1):
+            raise ValidationError(
+                {"hora": "Debes reservar con al menos 1 hora de antelación."}
+            )
+        self.fecha = fecha_hora
+        self.hora = hora
 
     def puede_cancelar(self):
         limite_cancelacion = self.fecha - timezone.timedelta(days=1)
@@ -53,4 +82,80 @@ class BloqueoHora(models.Model):
 
     def __str__(self):
         return f"{self.fecha} from {self.hora_inicio.strftime('%H:%M')} to {self.hora_fin.strftime('%H:%M')}"
+
+
+class HorarioEspecial(models.Model):
+    fecha = models.DateField(unique=True, verbose_name=_("Fecha"))
+    hora_apertura = models.TimeField(verbose_name=_("Hora de apertura"))
+    hora_cierre = models.TimeField(verbose_name=_("Hora de cierre"))
+    razon = models.CharField(
+        max_length=255,
+        blank=True,
+        null=True,
+        verbose_name=_("Razón"),
+    )
+
+    class Meta:
+        ordering = ("fecha",)
+        verbose_name = _("Horario especial")
+        verbose_name_plural = _("Horarios especiales")
+        constraints = [
+            models.CheckConstraint(
+                condition=models.Q(hora_apertura__lt=models.F("hora_cierre")),
+                name="appointments_horario_apertura_antes_cierre",
+            ),
+        ]
+
+    def clean(self):
+        super().clean()
+        if not self.fecha or not self.hora_apertura or not self.hora_cierre:
+            return
+
+        if self.hora_apertura >= self.hora_cierre:
+            raise ValidationError(
+                {"hora_cierre": "La hora de cierre debe ser posterior a la apertura."}
+            )
+
+        for value, field in (
+            (self.hora_apertura, "hora_apertura"),
+            (self.hora_cierre, "hora_cierre"),
+        ):
+            if value.minute % 30 or value.second or value.microsecond:
+                raise ValidationError(
+                    {field: "El horario debe usar intervalos exactos de 30 minutos."}
+                )
+
+        from .services.availability import get_schedule_conflicts
+
+        conflicts = get_schedule_conflicts(
+            day=self.fecha,
+            windows=((self.hora_apertura, self.hora_cierre),),
+            use_special=False,
+        )
+        if conflicts:
+            raise ValidationError(
+                "Este horario no puede aplicarse porque deja fuera del horario "
+                f"{len(conflicts)} reserva(s) existente(s)."
+            )
+
+        if self.pk:
+            previous_date = (
+                type(self).objects.filter(pk=self.pk)
+                .values_list("fecha", flat=True)
+                .first()
+            )
+            if previous_date and previous_date != self.fecha:
+                old_date_conflicts = get_schedule_conflicts(
+                    day=previous_date,
+                    use_special=False,
+                )
+                if old_date_conflicts:
+                    raise ValidationError(
+                        "No se puede cambiar la fecha porque el día anterior "
+                        "volvería al horario habitual y dejaría "
+                        f"{len(old_date_conflicts)} reserva(s) fuera."
+                    )
+
+    def __str__(self):
+        return f"{self.fecha}: {self.hora_apertura:%H:%M}-{self.hora_cierre:%H:%M}"
 

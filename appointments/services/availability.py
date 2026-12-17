@@ -1,258 +1,118 @@
-"""
-Availability logic for appointments:
-- slots
-- overlapping
-- service durationW
-"""
-from datetime import datetime, timedelta
+"""Central booking availability rules."""
+
+from datetime import date, datetime, time, timedelta
 
 from django.core.exceptions import ValidationError
 from django.db.models import Count
 from django.utils import timezone
 
-from appointments.models import Cita, FechaBloqueada, BloqueoHora
+from appointments.models import (
+    BloqueoHora,
+    Cita,
+    FechaBloqueada,
+    HorarioEspecial,
+)
 from services.models import Servicio
 
 
-# Valid hours
+STANDARD_WINDOWS = (
+    (time(8, 30), time(13, 0)),
+    (time(16, 0), time(20, 30)),
+)
 VALID_HOURS_CHOICES = [
-    ("08:30", "08:30 AM"),
-    ("09:00", "09:00 AM"),
-    ("09:30", "09:30 AM"),
-    ("10:00", "10:00 AM"),
-    ("10:30", "10:30 AM"),
-    ("11:00", "11:00 AM"),
-    ("11:30", "11:30 AM"),
-    ("12:00", "12:00 PM"),
-    ("12:30", "12:30 PM"),
-    ("16:00", "04:00 PM"),
-    ("16:30", "04:30 PM"),
-    ("17:00", "05:00 PM"),
-    ("17:30", "05:30 PM"),
-    ("18:00", "06:00 PM"),
-    ("18:30", "06:30 PM"),
-    ("19:00", "07:00 PM"),
-    ("19:30", "07:30 PM"),
-    ("20:00", "08:00 PM"),
+    (
+        f"{hour:02d}:{minute:02d}",
+        datetime.combine(date(2000, 1, 1), time(hour, minute)).strftime("%H:%M"),
+    )
+    for hour in range(24)
+    for minute in (0, 30)
 ]
+VALID_HOURS_VALUES = [value for value, _ in VALID_HOURS_CHOICES]
 
-VALID_HOURS_VALUES = [h for h, _ in VALID_HOURS_CHOICES]
 
+def _as_time(value):
+    if isinstance(value, str):
+        return datetime.strptime(value, "%H:%M").time()
+    return value
+
+
+def get_schedule_windows(day):
+    special = HorarioEspecial.objects.filter(fecha=day).first()
+    if special:
+        return ((special.hora_apertura, special.hora_cierre),)
+    return STANDARD_WINDOWS
+
+
+def _candidate_times(windows):
+    candidates = []
+    day = date(2000, 1, 1)
+    for opening, closing in windows:
+        current = datetime.combine(day, opening)
+        close = datetime.combine(day, closing)
+        while current < close:
+            candidates.append(current.time())
+            current += timedelta(minutes=30)
+    return candidates
+
+
+def get_start_hours_for_date(day, service_minutes):
+    duration = timedelta(minutes=service_minutes)
+    day_anchor = date(2000, 1, 1)
+    result = []
+    for candidate in _candidate_times(get_schedule_windows(day)):
+        start = datetime.combine(day_anchor, candidate)
+        if any(
+            datetime.combine(day_anchor, opening) <= start
+            and start + duration <= datetime.combine(day_anchor, closing)
+            for opening, closing in get_schedule_windows(day)
+        ):
+            result.append(candidate.strftime("%H:%M"))
+    return result
 
 
 def build_calendar_constraints(*, exclude_cita_id=None):
-    """
-    Devuelve toda la info necesaria para el calendario:
-    - fechas_ocupadas
-    - fechas_bloqueadas
-    - horas_ocupadas_por_fecha
-    - bloqueos_por_fecha
-
-    exclude_cita_id: para editar cita, excluye la cita actual del cálculo.
-    """
-    valid_hours_str = VALID_HOURS_VALUES
-
-    qs_citas = Cita.objects.filter(hora__in=valid_hours_str)
+    qs_citas = Cita.objects.all()
     if exclude_cita_id:
         qs_citas = qs_citas.exclude(id=exclude_cita_id)
 
-    # FULL DATES
     horas_por_dia = (
         qs_citas.values("fecha__date")
         .annotate(total_citas=Count("hora"))
-        .filter(total_citas=len(valid_hours_str))
+        .filter(total_citas=len(VALID_HOURS_VALUES))
     )
-    fechas_ocupadas = [e["fecha__date"].isoformat() for e in horas_por_dia]
+    fechas_ocupadas = [item["fecha__date"].isoformat() for item in horas_por_dia]
+    fechas_bloqueadas = list(
+        FechaBloqueada.objects.values_list("fecha", flat=True)
+    )
 
-    # BLOCKS
-    fechas_bloqueadas = [
-        f.isoformat() for f in FechaBloqueada.objects.values_list("fecha", flat=True)
-    ]
-
-    # BOOKED HRS - NOT AVAILABLE
     horas_ocupadas_por_fecha = {}
-    for c in qs_citas.select_related(None):
-        fecha_str = c.fecha.date().isoformat()
-        horas_ocupadas_por_fecha.setdefault(fecha_str, []).append(
-            c.hora.strftime("%H:%M")
-        )
+    for cita in qs_citas:
+        day = cita.fecha.date().isoformat()
+        horas_ocupadas_por_fecha.setdefault(day, []).append(cita.hora.strftime("%H:%M"))
 
-    # HRS BLOCKED BY DATE
     bloqueos_por_fecha = {}
     for bloqueo in BloqueoHora.objects.all():
-        fecha_str = bloqueo.fecha.isoformat()
-        bloqueos_por_fecha.setdefault(fecha_str, [])
-        for hour_str in valid_hours_str:
-            opt_time = datetime.strptime(hour_str, "%H:%M").time()
-            if bloqueo.hora_inicio <= opt_time < bloqueo.hora_fin:
-                bloqueos_por_fecha[fecha_str].append(hour_str)
+        day = bloqueo.fecha.isoformat()
+        bloqueos_por_fecha.setdefault(day, [])
+        for hour in VALID_HOURS_VALUES:
+            if bloqueo.hora_inicio <= _as_time(hour) < bloqueo.hora_fin:
+                bloqueos_por_fecha[day].append(hour)
 
-    return fechas_ocupadas, fechas_bloqueadas, horas_ocupadas_por_fecha, bloqueos_por_fecha
-
-
-def validate_datetime_for_booking(
-    *, fecha, hora, fecha_hora, service_minutes, exclude_cita_id=None
-):
-    """
-    Lanza ValidationError si la fecha/hora no es válida.
-    """
-    if FechaBloqueada.objects.filter(fecha=fecha).exists():
-        raise ValidationError({"fecha": "Esta fecha está bloqueada. Selecciona otra."})
-
-    # INTERVAL BLOCK
-    for bloqueo in BloqueoHora.objects.filter(fecha=fecha):
-        if overlaps_block(fecha_hora, service_minutes, bloqueo):
-            raise ValidationError({
-                "hora": (
-                    f"¡Chavalote! La duración del servicio pisa un bloqueo administrativo en esa fecha. "
-                    f"({bloqueo.hora_inicio:%H:%M} - {bloqueo.hora_fin:%H:%M})."
-                )
-            })
-
-
-    # CHECK CONFLICT
-    if has_duration_conflict(
-        fecha_hora_inicio=fecha_hora,
-        new_minutes=service_minutes,
-        exclude_cita_id=exclude_cita_id,
-    ):
-        raise ValidationError("Ya hay una cita que se solapa con ese horario.")
-
-
-def overlaps(existing_start, existing_minutes, new_start, new_minutes):
-    """
-    Devuelve True si dos intervalos de tiempo se solapan.
-    """
-    existing_end = existing_start + timedelta(minutes=existing_minutes)
-    new_end = new_start + timedelta(minutes=new_minutes)
-    return max(existing_start, new_start) < min(existing_end, new_end)
-
-def overlaps_block(start_dt, minutes, bloqueo):
-    """
-    True si el rango [start_dt, start_dt+minutes) pisa un bloqueo (hora_inicio-hora_fin).
-    """
-    end_dt = start_dt + timedelta(minutes=minutes)
-
-    block_start = timezone.make_aware(
-        datetime.combine(bloqueo.fecha, bloqueo.hora_inicio),
-        timezone.get_current_timezone(),
+    return (
+        fechas_ocupadas,
+        [day.isoformat() for day in fechas_bloqueadas],
+        horas_ocupadas_por_fecha,
+        bloqueos_por_fecha,
     )
-    block_end = timezone.make_aware(
-        datetime.combine(bloqueo.fecha, bloqueo.hora_fin),
-        timezone.get_current_timezone(),
-    )
-
-    return max(start_dt, block_start) < min(end_dt, block_end)
-
-
-
-def has_duration_conflict(*, fecha_hora_inicio, new_minutes, exclude_cita_id=None):
-    """
-    True si la nueva cita solapa con otra existente ese día, considerando duración.
-    """
-    day = fecha_hora_inicio.date()
-    qs = Cita.objects.filter(fecha__date=day)
-
-    if exclude_cita_id:
-        qs = qs.exclude(id=exclude_cita_id)
-
-    for c in qs.select_related("servicio"):
-        existing_start = c.fecha
-        existing_minutes = int(getattr(c.servicio, "duracion", 30) or 30)
-        if overlaps(existing_start, existing_minutes, fecha_hora_inicio, new_minutes):
-            return True
-
-    return False
-
-
-def build_unavailable_hours_by_date(*, service_minutes, exclude_cita_id=None, citas_qs=None):
-    """
-    Devuelve un dict:
-    {
-      "YYYY-MM-DD": ["10:00", "10:30", ...]
-    }
-    Marcando como no disponibles las horas de inicio que generarían solape
-    con citas existentes (considerando duración del servicio).
-    """
-    valid_hours_str = VALID_HOURS_VALUES
-    valid_times = [datetime.strptime(h, "%H:%M").time() for h in valid_hours_str]
-
-    # GROUP BOOKINGS
-    qs = citas_qs if citas_qs is not None else Cita.objects.all()
-
-    unavailable = {}
-
-    # PRELODING DATA
-    citas_por_dia = {}
-    for c in qs.select_related("servicio"):
-        day = c.fecha.date().isoformat()
-        citas_por_dia.setdefault(day, []).append(c)
-
-    for day_str, citas in citas_por_dia.items():
-        bloqueos = list(BloqueoHora.objects.filter(fecha=datetime.fromisoformat(day_str).date()))
-
-        for t in valid_times:
-            start_dt = timezone.make_aware(
-                datetime.combine(datetime.fromisoformat(day_str).date(), t),
-                timezone.get_current_timezone(),
-            )
-
-            conflict = False
-
-            # 1) ADMIN BLOCKS
-            for b in bloqueos:
-                if overlaps_block(start_dt, service_minutes, b):
-                    conflict = True
-                    break
-
-            # 2) EXISTING BOOKINGS
-            if not conflict:
-                for c in citas:
-                    existing_minutes = int(getattr(c.servicio, "duracion", 30) or 30)
-                    if overlaps(c.fecha, existing_minutes, start_dt, service_minutes):
-                        conflict = True
-                        break
-
-            if conflict:
-                unavailable.setdefault(day_str, []).append(t.strftime("%H:%M"))
-
-    return unavailable
-
-
-def build_unavailable_by_service(*, exclude_cita_id=None):
-    """
-    Devuelve:
-    {
-      "service_id": { "YYYY-MM-DD": ["10:00", ...] }
-    }
-    Optimizado: carga citas una vez y reutiliza.
-    """
-    citas_qs = Cita.objects.select_related("servicio")
-    if exclude_cita_id:
-        citas_qs = citas_qs.exclude(id=exclude_cita_id)
-
-    unavailable_by_service = {}
-    for s in Servicio.objects.only("id", "duracion"):
-        minutes = int(getattr(s, "duracion", 30) or 30)
-        unavailable_by_service[str(s.id)] = build_unavailable_hours_by_date( # type: ignore[arg-type] 
-            service_minutes=minutes,
-            citas_qs=citas_qs,
-        )
-
-    return unavailable_by_service
 
 
 def normalize_booking_datetime(*, fecha, hora):
-    """
-    Normaliza inputs del form y devuelve:
-    (fecha_date, hora_time, fecha_hora_aware)
-    """
     if isinstance(fecha, datetime):
-        fecha = fecha.date()
-
-    if isinstance(hora, str):
-        hora = datetime.strptime(hora, "%H:%M").time()
-
+        if timezone.is_aware(fecha):
+            fecha = timezone.localtime(fecha).date()
+        else:
+            fecha = fecha.date()
+    hora = _as_time(hora)
     fecha_hora = timezone.make_aware(
         datetime.combine(fecha, hora),
         timezone.get_current_timezone(),
@@ -260,40 +120,189 @@ def normalize_booking_datetime(*, fecha, hora):
     return fecha, hora, fecha_hora
 
 
+def overlaps(existing_start, existing_minutes, new_start, new_minutes):
+    existing_end = existing_start + timedelta(minutes=existing_minutes)
+    new_end = new_start + timedelta(minutes=new_minutes)
+    return max(existing_start, new_start) < min(existing_end, new_end)
 
-def get_unavailable_start_hours_for_date(*, day, service_minutes, exclude_cita_id=None):
-    """
-    Returns ["10:00", "10:30", ...].
-    1 booking query + 1 block query.
-    """
+
+def overlaps_block(start_dt, minutes, bloqueo):
+    end_dt = start_dt + timedelta(minutes=minutes)
     tz = timezone.get_current_timezone()
-    valid_times = [datetime.strptime(h, "%H:%M").time() for h in VALID_HOURS_VALUES]
+    block_start = timezone.make_aware(
+        datetime.combine(bloqueo.fecha, bloqueo.hora_inicio),
+        tz,
+    )
+    block_end = timezone.make_aware(
+        datetime.combine(bloqueo.fecha, bloqueo.hora_fin),
+        tz,
+    )
+    return max(start_dt, block_start) < min(end_dt, block_end)
 
-    qs = Cita.objects.filter(fecha__date=day).select_related("servicio")
+
+def _is_in_schedule(day, start_time, service_minutes, windows=None):
+    if start_time.minute % 30 or start_time.second or start_time.microsecond:
+        return False
+    windows = windows or get_schedule_windows(day)
+    anchor = date(2000, 1, 1)
+    start = datetime.combine(anchor, start_time)
+    end = start + timedelta(minutes=service_minutes)
+    return any(
+        datetime.combine(anchor, opening) <= start
+        and end <= datetime.combine(anchor, closing)
+        for opening, closing in windows
+    )
+
+
+def get_schedule_conflicts(*, day, windows=None, exclude_cita_id=None, use_special=True):
+    if windows is None:
+        windows = get_schedule_windows(day) if use_special else STANDARD_WINDOWS
+    citas = Cita.objects.filter(fecha__date=day).select_related("servicio")
     if exclude_cita_id:
-        qs = qs.exclude(id=exclude_cita_id)
-    citas = list(qs)
+        citas = citas.exclude(pk=exclude_cita_id)
+    return [
+        cita
+        for cita in citas
+        if not _is_in_schedule(
+            day,
+            cita.hora,
+            int(getattr(cita.servicio, "duracion", 30) or 30),
+            windows,
+        )
+    ]
 
+
+def has_duration_conflict(*, fecha_hora_inicio, new_minutes, exclude_cita_id=None):
+    citas = Cita.objects.filter(fecha__date=fecha_hora_inicio.date())
+    if exclude_cita_id:
+        citas = citas.exclude(id=exclude_cita_id)
+    return any(
+        overlaps(
+            cita.fecha,
+            int(getattr(cita.servicio, "duracion", 30) or 30),
+            fecha_hora_inicio,
+            new_minutes,
+        )
+        for cita in citas.select_related("servicio")
+    )
+
+
+def validate_datetime_for_booking(
+    *, fecha, hora, fecha_hora, service_minutes, exclude_cita_id=None
+):
+    if FechaBloqueada.objects.filter(fecha=fecha).exists():
+        raise ValidationError({"fecha": "Esta fecha está bloqueada. Selecciona otra."})
+
+    special = HorarioEspecial.objects.filter(fecha=fecha).exists()
+    if fecha.weekday() >= 5 and not special:
+        raise ValidationError({"fecha": "¡El finde no curro mi niño!"})
+
+    if not _is_in_schedule(fecha, hora, service_minutes):
+        raise ValidationError(
+            {
+                "hora": (
+                    "La hora seleccionada no está dentro del horario aplicable "
+                    "para la duración del servicio."
+                )
+            }
+        )
+
+    for bloqueo in BloqueoHora.objects.filter(fecha=fecha):
+        if overlaps_block(fecha_hora, service_minutes, bloqueo):
+            raise ValidationError(
+                {
+                    "hora": (
+                        "¡Chavalote! La duración del servicio pisa un bloqueo "
+                        f"administrativo en esa fecha ({bloqueo.hora_inicio:%H:%M} - "
+                        f"{bloqueo.hora_fin:%H:%M})."
+                    )
+                }
+            )
+
+    if has_duration_conflict(
+        fecha_hora_inicio=fecha_hora,
+        new_minutes=service_minutes,
+        exclude_cita_id=exclude_cita_id,
+    ):
+        raise ValidationError({"hora": "Ya hay una cita que se solapa con ese horario."})
+
+
+def get_available_start_hours_for_date(
+    *, day, service_minutes, exclude_cita_id=None
+):
+    if (
+        FechaBloqueada.objects.filter(fecha=day).exists()
+        or (day.weekday() >= 5 and not HorarioEspecial.objects.filter(fecha=day).exists())
+    ):
+        return []
+
+    candidates = get_start_hours_for_date(day, service_minutes)
+    citas = Cita.objects.filter(fecha__date=day).select_related("servicio")
+    if exclude_cita_id:
+        citas = citas.exclude(id=exclude_cita_id)
+    citas = list(citas)
     bloqueos = list(BloqueoHora.objects.filter(fecha=day))
+    available = []
 
-    unavailable = []
-    for t in valid_times:
-        start_dt = timezone.make_aware(datetime.combine(day, t), tz)
-
-        #  BLOCKS + OVERLAPPING
-        if any(overlaps_block(start_dt, service_minutes, b) for b in bloqueos):
-            unavailable.append(t.strftime("%H:%M"))
+    for value in candidates:
+        _, _, start = normalize_booking_datetime(fecha=day, hora=value)
+        if any(overlaps_block(start, service_minutes, block) for block in bloqueos):
             continue
+        if any(
+            overlaps(
+                cita.fecha,
+                int(getattr(cita.servicio, "duracion", 30) or 30),
+                start,
+                service_minutes,
+            )
+            for cita in citas
+        ):
+            continue
+        available.append(value)
+    return available
 
-        conflict = False
-        for c in citas:
-            existing_minutes = int(getattr(c.servicio, "duracion", 30) or 30)
-            if overlaps(c.fecha, existing_minutes, start_dt, service_minutes):
-                conflict = True
-                break
 
-        if conflict:
-            unavailable.append(t.strftime("%H:%M"))
+def get_unavailable_start_hours_for_date(
+    *, day, service_minutes, exclude_cita_id=None
+):
+    candidates = get_start_hours_for_date(day, service_minutes)
+    available = set(
+        get_available_start_hours_for_date(
+            day=day,
+            service_minutes=service_minutes,
+            exclude_cita_id=exclude_cita_id,
+        )
+    )
+    return [value for value in candidates if value not in available]
 
-    return unavailable
 
+def build_unavailable_hours_by_date(
+    *, service_minutes, exclude_cita_id=None, citas_qs=None
+):
+    days = {
+        cita.fecha.date()
+        for cita in (citas_qs if citas_qs is not None else Cita.objects.all())
+    }
+    days.update(BloqueoHora.objects.values_list("fecha", flat=True))
+    return {
+        day.isoformat(): get_unavailable_start_hours_for_date(
+            day=day,
+            service_minutes=service_minutes,
+            exclude_cita_id=exclude_cita_id,
+        )
+        for day in days
+    }
+
+
+def build_unavailable_by_service(*, exclude_cita_id=None):
+    citas_qs = Cita.objects.select_related("servicio")
+    if exclude_cita_id:
+        citas_qs = citas_qs.exclude(id=exclude_cita_id)
+    return {
+        str(servicio.id): build_unavailable_hours_by_date(
+            service_minutes=int(getattr(servicio, "duracion", 30) or 30),
+            exclude_cita_id=exclude_cita_id,
+            citas_qs=citas_qs,
+        )
+        for servicio in Servicio.objects.only("id", "duracion")
+    }

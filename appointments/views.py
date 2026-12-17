@@ -20,6 +20,7 @@ from .models import Cita
 from .services.forms import apply_validation_error_to_form
 from .services.availability import (
     build_calendar_constraints,
+    get_available_start_hours_for_date,
     normalize_booking_datetime,
     validate_datetime_for_booking,
     get_unavailable_start_hours_for_date,
@@ -341,7 +342,12 @@ def availability_for_date(request):
         service_minutes=service_minutes,
         exclude_cita_id=exclude_cita_id,
     )
-    return JsonResponse({"unavailable": unavailable})
+    available = get_available_start_hours_for_date(
+        day=day,
+        service_minutes=service_minutes,
+        exclude_cita_id=exclude_cita_id,
+    )
+    return JsonResponse({"available": available, "unavailable": unavailable})
 
 
 @login_required
