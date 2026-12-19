@@ -68,7 +68,7 @@ The Django project is organized into dedicated applications:
 ```text
 cabigote/       # Project settings, URL configuration, deployment configuration
 appointments/   # Booking, availability, and appointment administration
-core/           # Shared views, utilities, dashboard statistics, and tests
+core/           # Shared views, utilities, and dashboard statistics
 products/       # Image/product gallery
 reports/        # Reporting workflows
 reviews/        # Customer reviews
@@ -76,6 +76,8 @@ services/       # Service catalog
 users/          # User-facing account and profile functionality
 templates/      # Shared and overridden Django templates
 static/         # CSS, JavaScript, images, PWA resources
+tests/python/   # Django tests grouped by application and shared test support
+tests/js/       # Node.js tests
 manage.py       # Django management entry point
 ```
 
@@ -131,21 +133,29 @@ By default, Django's development server is available at `http://127.0.0.1:8000/`
 
 ## Tests and quality checks
 
-Run the Django checks and tests:
+Run Django checks and tests only in an authorized, isolated test environment
+without access to production credentials or data:
 
 ```bash
 python manage.py check
 python manage.py test
+python manage.py test tests.python.appointments
+python manage.py test tests.python.core
+python manage.py test tests.python.users
 ```
 
-Run the existing Node-based test command documented in the repository's JavaScript tooling, if present. Before committing:
+Run the JavaScript tests:
+
+```bash
+node --test tests/js/*.test.js tests/js/*.test.cjs
+```
+
+Before committing:
 
 ```bash
 git diff --check
 git status
 ```
-
-The most recent reported validation for the password-recovery work passed **166 Django tests and 6 Node tests**. These counts are historical development results, not a guarantee of the current branch's test status; rerun the suite after changes.
 
 ## Security and permissions
 
