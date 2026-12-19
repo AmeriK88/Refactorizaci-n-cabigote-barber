@@ -5,11 +5,11 @@ const test = require("node:test");
 const vm = require("node:vm");
 
 const adminThemeScript = fs.readFileSync(
-  path.join(__dirname, "..", "static", "admin", "js", "admin-theme.js"),
+  path.join(__dirname, "..", "..", "static", "admin", "js", "admin-theme.js"),
   "utf8",
 );
 const chartScript = fs.readFileSync(
-  path.join(__dirname, "..", "static", "admin", "js", "citas_dashboard_chart.js"),
+  path.join(__dirname, "..", "..", "static", "admin", "js", "citas_dashboard_chart.js"),
   "utf8",
 );
 

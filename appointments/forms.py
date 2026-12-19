@@ -169,7 +169,7 @@ class CitaAdminForm(forms.ModelForm):
         fields = "__all__"
 
     class Media:
-        js = ("appointments/js/availability.js",)
+        js = ("js/availability.js",)
 
     def __init__(self, *args, **kwargs):
         super().__init__(*args, **kwargs)

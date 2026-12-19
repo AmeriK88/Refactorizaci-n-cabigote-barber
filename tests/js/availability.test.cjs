@@ -5,7 +5,7 @@ const test = require("node:test");
 const vm = require("node:vm");
 
 const script = readFileSync(
-  path.join(__dirname, "static", "appointments", "js", "availability.js"),
+  path.join(__dirname, "..", "..", "static", "js", "availability.js"),
   "utf8",
 );
 

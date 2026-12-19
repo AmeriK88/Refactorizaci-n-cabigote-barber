@@ -5,7 +5,7 @@ const test = require("node:test");
 const vm = require("node:vm");
 
 const navScript = fs.readFileSync(
-  path.join(__dirname, "..", "static", "admin", "js", "admin-nav.js"),
+  path.join(__dirname, "..", "..", "static", "admin", "js", "admin-nav.js"),
   "utf8",
 );
 
