@@ -23,7 +23,7 @@ from appointments.services.dashboard_stats import (
 )
 from core.context_processors import mensaje_especial_context
 from core.models import ContadorVisitas, MensajeEspecial
-from core.tests import STATIC_STORAGES
+from tests.python.support import STATIC_STORAGES
 from products.models import Imagen
 from services.models import Servicio
 

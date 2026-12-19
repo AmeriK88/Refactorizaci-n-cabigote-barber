@@ -1,6 +1,7 @@
 from pathlib import Path
 
 import admin_interface
+from django.conf import settings
 from django.contrib import admin
 from django.contrib.auth import get_user_model
 from django.contrib.auth.models import Group
@@ -9,17 +10,12 @@ from django.test import Client, SimpleTestCase, TestCase, override_settings
 from django.urls import reverse
 
 from services.models import Servicio
+from tests.python.support import STATIC_STORAGES
 
 
 class AdminThemeIntegrationTests(SimpleTestCase):
     def test_theme_assets_and_both_controls_are_in_shared_partial(self):
-        storages = {
-            "default": {"BACKEND": "django.core.files.storage.FileSystemStorage"},
-            "staticfiles": {
-                "BACKEND": "django.contrib.staticfiles.storage.StaticFilesStorage"
-            },
-        }
-        with override_settings(STORAGES=storages):
+        with override_settings(STORAGES=STATIC_STORAGES):
             rendered = get_template("admin/color_theme_toggle.html").render({})
 
         self.assertEqual(rendered.count("admin/css/adminDashboard.css"), 1)
@@ -34,7 +30,7 @@ class AdminThemeIntegrationTests(SimpleTestCase):
         base_site = get_template("admin/base_site.html")
         base = get_template("admin/base.html")
         stylesheet = (
-            Path(__file__).resolve().parents[1]
+            settings.BASE_DIR
             / "static"
             / "admin"
             / "css"
@@ -72,7 +68,7 @@ class AdminShellStylesheetTests(SimpleTestCase):
     @classmethod
     def setUpClass(cls):
         super().setUpClass()
-        path = Path(__file__).resolve().parents[1] / "static" / "admin" / "css" / "adminDashboard.css"
+        path = settings.BASE_DIR / "static" / "admin" / "css" / "adminDashboard.css"
         cls.css = path.read_text(encoding="utf-8")
 
     def test_shell_components_use_stable_native_selectors(self):
@@ -103,12 +99,6 @@ class AdminShellStylesheetTests(SimpleTestCase):
         include = base.index('{% include "admin/color_theme_toggle.html" %}')
         popup_guard = base.rfind("{% if not is_popup %}", 0, include)
         self.assertGreater(popup_guard, base.rfind("<body", 0, header))
-
-
-STATIC_STORAGES = {
-    "default": {"BACKEND": "django.core.files.storage.FileSystemStorage"},
-    "staticfiles": {"BACKEND": "django.contrib.staticfiles.storage.StaticFilesStorage"},
-}
 
 
 @override_settings(STORAGES=STATIC_STORAGES, SECURE_SSL_REDIRECT=False)
@@ -189,7 +179,7 @@ class AdminResponsiveNavigationSourceTests(SimpleTestCase):
     @classmethod
     def setUpClass(cls):
         super().setUpClass()
-        static = Path(__file__).resolve().parents[1] / "static" / "admin"
+        static = settings.BASE_DIR / "static" / "admin"
         cls.css = (static / "css" / "adminDashboard.css").read_text(encoding="utf-8")
         cls.js = (static / "js" / "admin-nav.js").read_text(encoding="utf-8")
 
@@ -222,7 +212,7 @@ class AdminChangelistStylesheetTests(SimpleTestCase):
     @classmethod
     def setUpClass(cls):
         super().setUpClass()
-        path = Path(__file__).resolve().parents[1] / "static" / "admin" / "css" / "adminDashboard.css"
+        path = settings.BASE_DIR / "static" / "admin" / "css" / "adminDashboard.css"
         cls.css = path.read_text(encoding="utf-8")
         cls.block = cls.css.split("TABLAS Y LISTADOS (fase 3B)", 1)[1].split("@keyframes cb-spin", 1)[0]
 
@@ -339,7 +329,7 @@ class StatusBadgeTests(SimpleTestCase):
         self.assertIn("&lt;script&gt;", html)
 
     def test_admins_no_longer_use_emojis_or_literal_colors(self):
-        root = Path(__file__).resolve().parents[1]
+        root = settings.BASE_DIR
         for rel in ("users/admin.py", "reviews/admin.py"):
             source = (root / rel).read_text(encoding="utf-8")
             with self.subTest(file=rel):
@@ -352,7 +342,7 @@ class AdminBadgeAndDestructiveActionStylesTests(SimpleTestCase):
     @classmethod
     def setUpClass(cls):
         super().setUpClass()
-        path = Path(__file__).resolve().parents[1] / "static" / "admin" / "css" / "adminDashboard.css"
+        path = settings.BASE_DIR / "static" / "admin" / "css" / "adminDashboard.css"
         cls.css = path.read_text(encoding="utf-8")
 
     def test_badge_variants_use_tokens(self):
@@ -381,7 +371,7 @@ class AdminFormsStylesheetTests(SimpleTestCase):
     @classmethod
     def setUpClass(cls):
         super().setUpClass()
-        path = Path(__file__).resolve().parents[1] / "static" / "admin" / "css" / "adminDashboard.css"
+        path = settings.BASE_DIR / "static" / "admin" / "css" / "adminDashboard.css"
         cls.block = path.read_text(encoding="utf-8").split("FORMULARIOS (fase 3C)", 1)[1].split("@keyframes cb-spin", 1)[0]
 
     def test_forms_block_uses_tokens_only(self):

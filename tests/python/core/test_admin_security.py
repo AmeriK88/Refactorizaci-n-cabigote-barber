@@ -8,7 +8,7 @@ from django.urls import reverse
 from django.utils import timezone
 
 from appointments.models import Cita
-from core.tests import STATIC_STORAGES
+from tests.python.support import STATIC_STORAGES
 from reports.models import ReporteDiario, ReporteMensual
 from services.models import Servicio
 

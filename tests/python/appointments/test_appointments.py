@@ -9,7 +9,7 @@ from django.core.exceptions import ValidationError
 from appointments.models import FechaBloqueada, BloqueoHora
 from appointments.services.availability import validate_datetime_for_booking
 
-from .models import Cita
+from appointments.models import Cita
 from services.models import Servicio
 
 from appointments.services.availability import has_duration_conflict

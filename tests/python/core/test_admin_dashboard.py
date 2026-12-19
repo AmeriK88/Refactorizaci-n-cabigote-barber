@@ -1,7 +1,7 @@
 import datetime as dt
 import re
-from pathlib import Path
 
+from django.conf import settings
 from django.contrib.auth import get_user_model
 from django.db import connection
 from django.test.utils import CaptureQueriesContext
@@ -10,10 +10,10 @@ from django.utils import timezone
 
 from appointments.models import Cita
 from appointments.services.dashboard_stats import dashboard_appointment_summary
-from core.test_admin_security import AdminSecurityBase, grant
 from services.models import Servicio
+from tests.python.core.test_admin_security import AdminSecurityBase, grant
 
-CSS = Path(__file__).resolve().parents[1] / "static" / "admin" / "css" / "adminDashboard.css"
+CSS = settings.BASE_DIR / "static" / "admin" / "css" / "adminDashboard.css"
 EMOJIS = "📆💶🛠👥📥👁🔮✂🧠📅📊"
 
 

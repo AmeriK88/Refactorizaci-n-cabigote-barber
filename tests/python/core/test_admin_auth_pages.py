@@ -14,8 +14,8 @@ from django.core import mail
 from django.test import Client, TestCase, override_settings
 from django.urls import resolve, reverse
 
-from core.test_admin_security import AdminSecurityBase, PASSWORD
-from core.tests import STATIC_STORAGES
+from tests.python.core.test_admin_security import AdminSecurityBase, PASSWORD
+from tests.python.support import STATIC_STORAGES
 
 NEW_PASSWORD = "Nuev0-Secreto-9731"  # nosec - credencial de prueba
 CSS = "admin/css/adminDashboard.css"

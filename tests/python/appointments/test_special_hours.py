@@ -14,16 +14,16 @@ from django.utils.translation import override as override_language
 
 from services.models import Servicio
 
-from .models import Cita, BloqueoHora, FechaBloqueada, HorarioEspecial
-from .forms import CitaAdminForm, CitaForm
-from .services.availability import (
+from appointments.models import Cita, BloqueoHora, FechaBloqueada, HorarioEspecial
+from appointments.forms import CitaAdminForm, CitaForm
+from appointments.services.availability import (
     STANDARD_WINDOWS,
     get_available_start_hours_for_date,
     get_booking_availability_for_date,
     get_start_hours_for_date,
     validate_datetime_for_booking,
 )
-from .views import availability_for_date
+from appointments.views import availability_for_date
 
 
 class SpecialScheduleTests(TestCase):
