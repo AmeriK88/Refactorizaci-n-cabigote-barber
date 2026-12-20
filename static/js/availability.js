@@ -15,6 +15,13 @@ document.addEventListener("DOMContentLoaded", () => {
   const placeholder = new Option("Seleccione una hora", "");
   const unavailableLabel = hourInput.dataset.unavailableLabel;
   const availabilityError = hourInput.dataset.availabilityError;
+  const alertsEnabled = dateInput.dataset.availabilityAlerts === "true";
+  const alerts = {
+    blocked: "Ese día no curro, máquina. Está bloqueado.",
+    closed: "Ese día no curro, máquina.",
+    fully_booked: "Ese día está completo completo, niñote.",
+    unavailable: "Mi niño, este día ya no tiene hueco ni pa’ colar un café ☕. Elige otro.",
+  };
   if (!unavailableLabel) {
     console.error("Falta la etiqueta de horas no disponibles");
     return;
@@ -27,8 +34,9 @@ document.addEventListener("DOMContentLoaded", () => {
   };
 
   const fetchAvailability = async (serviceId, day) => {
-    if (!availabilityUrl || !serviceId || !day) return null;
-    const params = new URLSearchParams({ service_id: serviceId, date: day });
+    if (!availabilityUrl || !day) return null;
+    const params = new URLSearchParams({ date: day });
+    if (serviceId) params.set("service_id", serviceId);
     if (excludeId) params.set("exclude_cita_id", String(excludeId));
 
     const response = await fetch(`${availabilityUrl}?${params}`, {
@@ -36,7 +44,11 @@ document.addEventListener("DOMContentLoaded", () => {
     });
     if (!response.ok) throw new Error(`HTTP ${response.status}`);
     const data = await response.json();
-    if (!Array.isArray(data.available) || !Array.isArray(data.unavailable)) {
+    if (
+      !Array.isArray(data.available) || !Array.isArray(data.unavailable) ||
+      !Array.isArray(data.causes) ||
+      !["unchecked", "available", "blocked", "closed", "fully_booked", "unavailable"].includes(data.status)
+    ) {
       throw new Error("Respuesta de disponibilidad inválida");
     }
     return data;
@@ -58,7 +70,7 @@ document.addEventListener("DOMContentLoaded", () => {
 
   let requestSerial = 0;
   let refreshTimer = null;
-  const updateHours = async (preserveUnavailableSelection = false) => {
+  const updateHours = async ({ preserveUnavailableSelection = false, explicit = false } = {}) => {
     const serial = ++requestSerial;
     if (refreshTimer !== null) {
       clearTimeout(refreshTimer);
@@ -66,25 +78,38 @@ document.addEventListener("DOMContentLoaded", () => {
     }
     const day = normalizeDate(dateInput.value);
     const serviceId = serviceInput.value;
-    if (!day || !serviceId) {
+    if (!day || (!serviceId && !alertsEnabled)) {
       renderHours({ available: [], unavailable: [] }, "");
+      hourInput.setCustomValidity("");
       return;
     }
 
     const selected = hourInput.value;
     try {
       const availability = await fetchAvailability(serviceId, day);
-      if (serial !== requestSerial || availability === null) return;
+      if (
+        serial !== requestSerial || availability === null ||
+        day !== normalizeDate(dateInput.value) || serviceId !== serviceInput.value
+      ) return;
       hourInput.setCustomValidity("");
+      if (alertsEnabled && explicit && alerts[availability.status]) {
+        alert(alerts[availability.status]);
+        dateInput.value = "";
+        renderHours({ available: [], unavailable: [] }, "");
+        return;
+      }
       renderHours(availability, selected, preserveUnavailableSelection);
       if (Number.isFinite(availability.refresh_in_ms) && availability.refresh_in_ms > 0) {
         refreshTimer = setTimeout(
-          () => updateHours(true),
+          () => updateHours({ preserveUnavailableSelection: true }),
           Math.min(availability.refresh_in_ms, 2147483647)
         );
       }
     } catch (error) {
-      if (serial !== requestSerial) return;
+      if (
+        serial !== requestSerial || day !== normalizeDate(dateInput.value) ||
+        serviceId !== serviceInput.value
+      ) return;
       console.error("No se pudo cargar la disponibilidad", error);
       renderHours({ available: [], unavailable: [] }, "");
       hourInput.setCustomValidity(availabilityError);
@@ -92,7 +117,14 @@ document.addEventListener("DOMContentLoaded", () => {
     }
   };
 
-  dateInput.addEventListener("change", () => updateHours());
-  serviceInput.addEventListener("change", () => updateHours());
-  updateHours(true);
+  dateInput.addEventListener("input", () => {
+    requestSerial++;
+    if (refreshTimer !== null) {
+      clearTimeout(refreshTimer);
+      refreshTimer = null;
+    }
+  });
+  dateInput.addEventListener("change", () => updateHours({ explicit: true }));
+  serviceInput.addEventListener("change", () => updateHours({ explicit: true }));
+  updateHours({ preserveUnavailableSelection: true });
 });

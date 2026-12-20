@@ -319,20 +319,59 @@ def minimum_booking_start():
     return timezone.now() + timedelta(hours=1)
 
 
-def get_booking_availability_for_date(
-    *, day, service_minutes, exclude_cita_id=None, earliest_start=None
+def _bookings_cover_windows(day, windows, citas):
+    tz = timezone.get_current_timezone()
+    intervals = sorted(
+        (
+            cita.fecha,
+            cita.fecha + timedelta(minutes=int(getattr(cita.servicio, "duracion", 30) or 30)),
+        )
+        for cita in citas
+    )
+    for opening, closing in windows:
+        cursor = timezone.make_aware(datetime.combine(day, opening), tz)
+        end = timezone.make_aware(datetime.combine(day, closing), tz)
+        for start, finish in intervals:
+            if finish <= cursor:
+                continue
+            if start > cursor:
+                break
+            cursor = max(cursor, finish)
+            if cursor >= end:
+                break
+        if cursor < end:
+            return False
+    return bool(windows)
+
+
+def get_booking_availability_details_for_date(
+    *, day, service_minutes=None, exclude_cita_id=None, earliest_start=None
 ):
+    """Return slot lists and day status; without a service, only check day closure."""
     special = HorarioEspecial.objects.filter(fecha=day).first()
     windows = (
         ((special.hora_apertura, special.hora_cierre),)
         if special else STANDARD_WINDOWS
     )
-    candidates = _get_start_hours_for_windows(windows, service_minutes)
-    if (
-        FechaBloqueada.objects.filter(fecha=day).exists()
-        or (day.weekday() >= 5 and not special)
-    ):
-        return [], candidates
+    candidates = (
+        _get_start_hours_for_windows(windows, service_minutes)
+        if service_minutes is not None else []
+    )
+    result = {
+        "available": [],
+        "unavailable": [],
+        "status": "unchecked",
+        "causes": [],
+        "special_schedule": bool(special),
+    }
+    if FechaBloqueada.objects.filter(fecha=day).exists():
+        result.update(status="blocked", causes=["blocked_date"], unavailable=candidates)
+        return result
+    if day.weekday() >= 5 and not special:
+        result.update(status="closed", causes=["regular_closure"], unavailable=candidates)
+        return result
+    if service_minutes is None:
+        return result
 
     citas = Cita.objects.filter(fecha__date=day).select_related("servicio")
     if exclude_cita_id:
@@ -341,26 +380,53 @@ def get_booking_availability_for_date(
     bloqueos = list(BloqueoHora.objects.filter(fecha=day))
     available = []
     unavailable = []
+    causes = set()
+    if not candidates:
+        causes.add("service_duration")
 
     for value in candidates:
         _, _, start = normalize_booking_datetime(fecha=day, hora=value)
-        if (
-            (earliest_start is not None and start < earliest_start)
-            or any(overlaps_block(start, service_minutes, block) for block in bloqueos)
-            or any(
-                overlaps(
-                    cita.fecha,
-                    int(getattr(cita.servicio, "duracion", 30) or 30),
-                    start,
-                    service_minutes,
-                )
-                for cita in citas
+        reasons = set()
+        if earliest_start is not None and start < earliest_start:
+            reasons.add("minimum_notice")
+        if any(overlaps_block(start, service_minutes, block) for block in bloqueos):
+            reasons.add("hour_block")
+        if any(
+            overlaps(
+                cita.fecha,
+                int(getattr(cita.servicio, "duracion", 30) or 30),
+                start,
+                service_minutes,
             )
+            for cita in citas
         ):
+            reasons.add("bookings")
+        if reasons:
+            causes.update(reasons)
             unavailable.append(value)
         else:
             available.append(value)
-    return available, unavailable
+    status = "available" if available else "unavailable"
+    if (
+        not available
+        and causes == {"bookings"}
+        and _bookings_cover_windows(day, windows, citas)
+    ):
+        status = "fully_booked"
+    result.update(
+        available=available, unavailable=unavailable, status=status, causes=sorted(causes)
+    )
+    return result
+
+
+def get_booking_availability_for_date(
+    *, day, service_minutes, exclude_cita_id=None, earliest_start=None
+):
+    result = get_booking_availability_details_for_date(
+        day=day, service_minutes=service_minutes, exclude_cita_id=exclude_cita_id,
+        earliest_start=earliest_start,
+    )
+    return result["available"], result["unavailable"]
 
 
 def get_unavailable_start_hours_for_date(

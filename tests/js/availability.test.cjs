@@ -9,7 +9,7 @@ const script = readFileSync(
   "utf8",
 );
 
-function setup({ responses, date, service = "1", selected = "", excludeId = "" }) {
+function setup({ responses, date, service = "1", selected = "", excludeId = "", publicForm = false }) {
   class Option {
     constructor(text, value) {
       this.textContent = text;
@@ -35,6 +35,7 @@ function setup({ responses, date, service = "1", selected = "", excludeId = "" }
   }
 
   const dateInput = input(date);
+  if (publicForm) dateInput.dataset.availabilityAlerts = "true";
   const serviceInput = input(service);
   const hourInput = input(selected);
   hourInput.dataset.unavailableLabel = "(No disponible)";
@@ -54,6 +55,7 @@ function setup({ responses, date, service = "1", selected = "", excludeId = "" }
 
   const requests = [];
   const timers = [];
+  const alerts = [];
   let onReady;
   const document = {
     querySelector(selector) {
@@ -72,10 +74,18 @@ function setup({ responses, date, service = "1", selected = "", excludeId = "" }
   const fetch = async (url) => {
     const params = new URL(url, "http://localhost").searchParams;
     requests.push(params);
-    const key = `${params.get("service_id")}|${params.get("date")}`;
+    const key = `${params.get("service_id") || ""}|${params.get("date")}`;
     assert.ok(responses[key], `Respuesta no configurada: ${key}`);
-    if (responses[key].status) return { ok: false, status: responses[key].status };
-    return { ok: true, json: async () => responses[key] };
+    const response = await responses[key];
+    if (typeof response.status === "number") return { ok: false, status: response.status };
+    return {
+      ok: true,
+      json: async () => ({
+        status: response.available.length ? "available" : "unavailable",
+        causes: [],
+        ...response,
+      }),
+    };
   };
 
   vm.runInNewContext(script, {
@@ -85,6 +95,7 @@ function setup({ responses, date, service = "1", selected = "", excludeId = "" }
     URLSearchParams,
     fetch,
     console,
+    alert(message) { alerts.push(message); },
     setTimeout(handler, delay) {
       const timer = { handler, delay, cancelled: false };
       timers.push(timer);
@@ -95,7 +106,7 @@ function setup({ responses, date, service = "1", selected = "", excludeId = "" }
     },
   });
   onReady();
-  return { dateInput, serviceInput, hourInput, requests, timers };
+  return { dateInput, serviceInput, hourInput, requests, timers, alerts };
 }
 
 const settle = () => new Promise((resolve) => setImmediate(resolve));
@@ -234,4 +245,133 @@ test("actualiza la disponibilidad al alcanzar el límite indicado por el servido
   assert.equal(state.requests.length, 2);
   assert.equal(option(state.hourInput, "10:00").disabled, true);
   assert.equal(option(state.hourInput, "10:00").textContent, "10:00 (No disponible)");
+});
+
+test("avisa y limpia solo tras selección pública explícita para cada estado", async () => {
+  const messages = {
+    blocked: "Ese día no curro, máquina. Está bloqueado.",
+    closed: "Ese día no curro, máquina.",
+    fully_booked: "Ese día está completo completo, niñote.",
+    unavailable: "Mi niño, este día ya no tiene hueco ni pa’ colar un café ☕. Elige otro.",
+  };
+  for (const [status, message] of Object.entries(messages)) {
+    const state = setup({
+      date: "",
+      publicForm: true,
+      responses: {
+        "1|2027-01-07": { status, causes: [status], available: [], unavailable: ["09:00"] },
+      },
+    });
+    state.dateInput.value = "2027-01-07";
+    await state.dateInput.events.change();
+    assert.deepEqual(state.alerts, [message]);
+    assert.equal(state.dateInput.value, "");
+    assert.equal(state.hourInput.value, "");
+    assert.deepEqual(state.hourInput.options.map((item) => item.value), [""]);
+  }
+});
+
+test("consulta fecha sin servicio y avisa solo por bloqueo o cierre", async () => {
+  const state = setup({
+    date: "", service: "", publicForm: true,
+    responses: {
+      "|2027-01-07": { status: "blocked", causes: ["blocked_date"], available: [], unavailable: [] },
+      "|2027-01-08": { status: "unchecked", causes: [], available: [], unavailable: [] },
+    },
+  });
+  state.dateInput.value = "2027-01-07";
+  await state.dateInput.events.change();
+  assert.equal(state.requests[0].has("service_id"), false);
+  assert.equal(state.alerts.length, 1);
+  assert.equal(state.dateInput.value, "");
+  state.dateInput.value = "2027-01-08";
+  await state.dateInput.events.change();
+  assert.equal(state.dateInput.value, "2027-01-08");
+  assert.equal(state.alerts.length, 1);
+});
+
+test("al cambiar el servicio avisa si ese servicio no cabe", async () => {
+  const state = setup({
+    date: "2027-01-07", service: "", publicForm: true,
+    responses: {
+      "|2027-01-07": { status: "unchecked", causes: [], available: [], unavailable: [] },
+      "2|2027-01-07": { status: "unavailable", causes: ["service_duration"], available: [], unavailable: [] },
+    },
+  });
+  await settle();
+  state.serviceInput.value = "2";
+  await state.serviceInput.events.change();
+  assert.equal(state.alerts.length, 1);
+  assert.match(state.alerts[0], /ya no tiene hueco/);
+  assert.equal(state.dateInput.value, "");
+});
+
+test("carga, administrador y temporizador no limpian ni muestran alertas", async () => {
+  const blocked = { status: "blocked", causes: ["blocked_date"], available: [], unavailable: ["09:00"] };
+  const initial = setup({ date: "2027-01-07", selected: "09:00", publicForm: true,
+    responses: { "1|2027-01-07": blocked } });
+  await settle();
+  assert.equal(initial.dateInput.value, "2027-01-07");
+  assert.equal(initial.hourInput.value, "09:00");
+  assert.equal(initial.alerts.length, 0);
+
+  const admin = setup({ date: "", responses: { "1|2027-01-07": blocked } });
+  admin.dateInput.value = "2027-01-07";
+  await admin.dateInput.events.change();
+  assert.equal(admin.dateInput.value, "2027-01-07");
+  assert.equal(option(admin.hourInput, "09:00").disabled, true);
+  assert.equal(admin.alerts.length, 0);
+
+  const response = { status: "available", causes: [], available: ["09:00"], unavailable: [], refresh_in_ms: 10 };
+  const timed = setup({ date: "2027-01-07", selected: "09:00", publicForm: true,
+    responses: { "1|2027-01-07": response } });
+  await settle();
+  Object.assign(response, { status: "unavailable", causes: ["minimum_notice"], available: [], unavailable: ["09:00"], refresh_in_ms: null });
+  await timed.timers[0].handler();
+  assert.equal(timed.dateInput.value, "2027-01-07");
+  assert.equal(timed.hourInput.value, "09:00");
+  assert.equal(timed.alerts.length, 0);
+});
+
+test("descarta respuestas antiguas y no confunde errores con falta de huecos", async () => {
+  let resolveOld;
+  const old = new Promise((resolve) => { resolveOld = resolve; });
+  const state = setup({
+    date: "", publicForm: true,
+    responses: {
+      "1|2027-01-07": old,
+      "1|2027-01-08": { status: "available", causes: [], available: ["10:00"], unavailable: [] },
+      "1|2027-01-09": { status: 503 },
+    },
+  });
+  state.dateInput.value = "2027-01-07";
+  const oldRequest = state.dateInput.events.change();
+  state.dateInput.value = "2027-01-08";
+  await state.dateInput.events.change();
+  resolveOld({ status: "blocked", causes: ["blocked_date"], available: [], unavailable: [] });
+  await oldRequest;
+  assert.equal(state.dateInput.value, "2027-01-08");
+  assert.equal(option(state.hourInput, "10:00").disabled, false);
+  assert.deepEqual(state.alerts, []);
+  state.dateInput.value = "2027-01-09";
+  await state.dateInput.events.change();
+  assert.equal(state.dateInput.value, "2027-01-09");
+  assert.deepEqual(state.alerts, []);
+  assert.equal(state.hourInput.validityReported, true);
+});
+
+test("descarta respuestas si cambia la fecha antes del evento change", async () => {
+  let resolveOld;
+  const old = new Promise((resolve) => { resolveOld = resolve; });
+  const state = setup({
+    date: "", publicForm: true, responses: { "1|2027-01-07": old },
+  });
+  state.dateInput.value = "2027-01-07";
+  const pending = state.dateInput.events.change();
+  state.dateInput.value = "2027-01-08";
+  state.dateInput.events.input();
+  resolveOld({ status: "blocked", causes: ["blocked_date"], available: [], unavailable: [] });
+  await pending;
+  assert.equal(state.dateInput.value, "2027-01-08");
+  assert.deepEqual(state.alerts, []);
 });

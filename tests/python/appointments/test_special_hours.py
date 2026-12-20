@@ -1,4 +1,4 @@
-from datetime import date, datetime, time, timedelta
+from datetime import date, datetime, time, timedelta, timezone as dt_timezone
 import json
 from unittest.mock import patch
 
@@ -346,6 +346,137 @@ class AvailabilityPriorityTests(TestCase):
         with self.assertNumQueries(7):
             response = availability_for_date(request)
         self.assertEqual(response.status_code, 200)
+
+    def test_date_only_classifies_blocked_closed_and_special_without_hours(self):
+        saturday = self.day + timedelta(days=(5 - self.day.weekday()) % 7)
+        request = RequestFactory().get("/availability/", {"date": saturday.isoformat()})
+        request.user = self.user
+        with self.assertNumQueries(4):
+            data = json.loads(availability_for_date(request).content)
+        self.assertEqual(data["status"], "closed")
+        self.assertEqual(data["causes"], ["regular_closure"])
+        self.assertEqual(data["available"], [])
+        self.assertEqual(data["unavailable"], [])
+        self.assertIsNone(data["refresh_in_ms"])
+
+        HorarioEspecial.objects.create(
+            fecha=saturday, hora_apertura=time(8), hora_cierre=time(10)
+        )
+        data = json.loads(availability_for_date(request).content)
+        self.assertEqual(data["status"], "unchecked")
+        self.assertTrue(data["special_schedule"])
+        FechaBloqueada.objects.create(fecha=saturday)
+        data = json.loads(availability_for_date(request).content)
+        self.assertEqual(data["status"], "blocked")
+        self.assertEqual(data["causes"], ["blocked_date"])
+        self.assertTrue(data["special_schedule"])
+
+    def test_endpoint_distinguishes_full_coverage_from_gaps_and_mixed_causes(self):
+        HorarioEspecial.objects.create(
+            fecha=self.day, hora_apertura=time(8), hora_cierre=time(10)
+        )
+        starts = []
+        for hour in (8, 9):
+            starts.append(Cita.objects.create(
+                usuario=self.user, servicio=self.service,
+                fecha=timezone.make_aware(datetime.combine(self.day, time(hour))),
+                hora=time(hour),
+            ))
+        request = RequestFactory().get(
+            "/availability/", {"date": self.day.isoformat(), "service_id": self.service.pk}
+        )
+        request.user = self.user
+        with self.assertNumQueries(7):
+            data = json.loads(availability_for_date(request).content)
+        self.assertEqual(data["status"], "fully_booked")
+        self.assertEqual(data["causes"], ["bookings"])
+        self.assertTrue(data["special_schedule"])
+
+        BloqueoHora.objects.create(
+            fecha=self.day, hora_inicio=time(8), hora_fin=time(8, 30)
+        )
+        data = json.loads(availability_for_date(request).content)
+        self.assertEqual(data["status"], "unavailable")
+        self.assertEqual(data["causes"], ["bookings", "hour_block"])
+        BloqueoHora.objects.all().delete()
+
+        starts[0].servicio = Servicio.objects.create(
+            nombre="Corto", descripcion="", precio=10, duracion=45
+        )
+        starts[0].save()
+        data = json.loads(availability_for_date(request).content)
+        self.assertEqual(data["available"], [])
+        self.assertEqual(data["status"], "unavailable")
+        self.assertEqual(data["causes"], ["bookings"])
+
+        request = RequestFactory().get(
+            "/availability/",
+            {"date": self.day.isoformat(), "service_id": self.service.pk,
+             "exclude_cita_id": starts[1].pk},
+        )
+        request.user = self.user
+        data = json.loads(availability_for_date(request).content)
+        self.assertEqual(data["status"], "available")
+        self.assertIn("09:00", data["available"])
+
+    def test_bookings_cover_both_regular_windows_without_covering_lunch(self):
+        long_service = Servicio.objects.create(
+            nombre="Jornada", descripcion="", precio=10, duracion=270
+        )
+        for start in (time(8, 30), time(16)):
+            Cita.objects.create(
+                usuario=self.user, servicio=long_service,
+                fecha=timezone.make_aware(datetime.combine(self.day, start)),
+                hora=start,
+            )
+        request = RequestFactory().get(
+            "/availability/", {"date": self.day.isoformat(), "service_id": self.service.pk}
+        )
+        request.user = self.user
+        data = json.loads(availability_for_date(request).content)
+        self.assertEqual(data["status"], "fully_booked")
+        self.assertFalse(data["special_schedule"])
+
+    def test_date_only_retries_the_version_snapshot(self):
+        request = RequestFactory().get("/availability/", {"date": self.day.isoformat()})
+        request.user = self.user
+        with patch("appointments.views.BookingAvailabilityLock.objects") as locks:
+            locks.values_list.return_value.get.side_effect = [0, 1, 1, 1]
+            data = json.loads(availability_for_date(request).content)
+        self.assertEqual(locks.values_list.return_value.get.call_count, 4)
+        self.assertEqual(data["status"], "unchecked")
+
+    def test_no_candidates_and_minimum_notice_have_explicit_causes(self):
+        HorarioEspecial.objects.create(
+            fecha=self.day, hora_apertura=time(8), hora_cierre=time(8, 30)
+        )
+        request = RequestFactory().get(
+            "/availability/", {"date": self.day.isoformat(), "service_id": self.service.pk}
+        )
+        request.user = self.user
+        data = json.loads(availability_for_date(request).content)
+        self.assertEqual(data["status"], "unavailable")
+        self.assertEqual(data["causes"], ["service_duration"])
+
+        self.service.duracion = 30
+        self.service.save()
+        with patch(
+            "appointments.services.availability.timezone.now",
+            return_value=timezone.make_aware(datetime.combine(self.day, time(8))),
+        ):
+            data = json.loads(availability_for_date(request).content)
+        self.assertEqual(data["status"], "unavailable")
+        self.assertEqual(data["causes"], ["minimum_notice"])
+
+    def test_public_new_date_min_uses_canary_local_date_only_for_creation(self):
+        instant = datetime(2027, 7, 5, 23, 30, tzinfo=dt_timezone.utc)
+        with timezone.override("Atlantic/Canary"), patch(
+            "django.utils.timezone.now", return_value=instant
+        ):
+            new_form = CitaForm()
+            edit_form = CitaForm(instance=Cita(pk=1))
+        self.assertEqual(new_form.fields["fecha"].widget.attrs["min"], "2027-07-06")
+        self.assertNotIn("min", edit_form.fields["fecha"].widget.attrs)
 
     def test_availability_query_count_for_single_existing_booking(self):
         self.service.duracion = 30

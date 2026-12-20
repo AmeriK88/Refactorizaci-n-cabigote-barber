@@ -86,6 +86,9 @@ class CitaForm(forms.ModelForm):
         self.fields["fecha"].widget.attrs["data-availability-url"] = reverse(
             "appointments:availability_for_date"
         )
+        self.fields["fecha"].widget.attrs["data-availability-alerts"] = "true"
+        if not self.instance.pk:
+            self.fields["fecha"].widget.attrs["min"] = timezone.localdate().isoformat()
         self.fields["hora"].widget.attrs["data-unavailable-label"] = _(
             "(No disponible)"
         )

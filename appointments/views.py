@@ -22,7 +22,7 @@ from .models import BookingAvailabilityLock, Cita
 from .services.forms import apply_validation_error_to_form
 from .services.availability import (
     build_calendar_constraints,
-    get_booking_availability_for_date,
+    get_booking_availability_details_for_date,
     minimum_booking_start,
     normalize_booking_datetime,
     validate_datetime_for_booking,
@@ -328,7 +328,7 @@ def availability_for_date(request):
     service_id = request.GET.get("service_id")
     date_str = request.GET.get("date")
 
-    if not service_id or not date_str:
+    if not date_str:
         return JsonResponse({"unavailable": []}, status=400)
 
     day = parse_date(date_str)
@@ -347,12 +347,14 @@ def availability_for_date(request):
             ):
                 citas = citas.filter(usuario=request.user)
             get_object_or_404(citas, pk=exclude_cita_id)
-        servicio = get_object_or_404(
-            Servicio.objects.only("id", "duracion"), id=service_id
-        )
-        service_minutes = int(getattr(servicio, "duracion", 30) or 30)
+        service_minutes = None
+        if service_id:
+            servicio = get_object_or_404(
+                Servicio.objects.only("id", "duracion"), id=service_id
+            )
+            service_minutes = int(getattr(servicio, "duracion", 30) or 30)
         earliest_start = minimum_booking_start()
-        available, unavailable = get_booking_availability_for_date(
+        availability = get_booking_availability_details_for_date(
             day=day,
             service_minutes=service_minutes,
             exclude_cita_id=exclude_cita_id,
@@ -366,16 +368,14 @@ def availability_for_date(request):
             status=503,
         )
     refresh_in_ms = None
-    if available:
-        _, _, next_start = normalize_booking_datetime(fecha=day, hora=available[0])
+    if availability["available"]:
+        _, _, next_start = normalize_booking_datetime(
+            fecha=day, hora=availability["available"][0]
+        )
         refresh_in_ms = max(
             1, ceil((next_start - earliest_start).total_seconds() * 1000) + 1
         )
-    return JsonResponse({
-        "available": available,
-        "unavailable": unavailable,
-        "refresh_in_ms": refresh_in_ms,
-    })
+    return JsonResponse({**availability, "refresh_in_ms": refresh_in_ms})
 
 
 @login_required
