@@ -130,6 +130,31 @@ class CitaAdmin(AvailabilityAdminMixin, admin.ModelAdmin):
 
     actions = ["marcar_como_vistas"]
 
+    def get_form(self, request, obj=None, change=False, **kwargs):
+        form_class = super().get_form(request, obj, change=change, **kwargs)
+        can_override = (
+            request.user.is_active
+            and request.user.is_staff
+            and (
+                self.has_change_permission(request, obj)
+                if obj is not None
+                else self.has_add_permission(request)
+            )
+        )
+
+        class RequestCitaForm(form_class):
+            def __init__(self, *args, **form_kwargs):
+                form_kwargs["can_override_schedule"] = can_override
+                super().__init__(*args, **form_kwargs)
+
+        return RequestCitaForm
+
+    def construct_change_message(self, request, form, formsets, add=False):
+        message = super().construct_change_message(request, form, formsets, add)
+        if getattr(form.instance, "_exception_override_used", False):
+            message.append({"changed": {"fields": ["Reserva fuera del horario autorizada"]}})
+        return message
+
     # Default: show current year only (unless user already filtered)
     def changelist_view(self, request, extra_context=None):
         if "year" not in request.GET and not request.GET.get("_changelist_filters"):

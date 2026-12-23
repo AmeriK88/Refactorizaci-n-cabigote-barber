@@ -166,6 +166,11 @@ class CitaAdminForm(forms.ModelForm):
         choices=CitaForm.HORA_CHOICES,
         label="Hora",
     )
+    permitir_fuera_horario = forms.BooleanField(
+        label="Permitir reserva fuera del horario establecido",
+        required=False,
+        help_text="Las demás restricciones se comprobarán al guardar.",
+    )
 
     class Meta:
         model = Cita
@@ -175,7 +180,14 @@ class CitaAdminForm(forms.ModelForm):
         js = ("js/availability.js",)
 
     def __init__(self, *args, **kwargs):
+        self.can_override_schedule = kwargs.pop("can_override_schedule", False)
         super().__init__(*args, **kwargs)
+        if not self.can_override_schedule:
+            self.fields.pop("permitir_fuera_horario", None)
+        date_widget = self.fields["fecha"].widget
+        if isinstance(date_widget, forms.SplitDateTimeWidget):
+            date_widget.widgets[0].input_type = "date"
+            date_widget.widgets[0].format = "%Y-%m-%d"
         self.fields["hora"].widget.attrs["data-availability-url"] = reverse(
             "appointments:availability_for_date"
         )
@@ -190,11 +202,20 @@ class CitaAdminForm(forms.ModelForm):
             self.fields["hora"].widget.attrs["data-exclude-cita-id"] = (
                 self.instance.pk
             )
+            if self.instance.horario_excepcional:
+                self.fields["hora"].widget.attrs["data-exceptional-hour"] = (
+                    self.instance.hora.strftime("%H:%M")
+                )
         if not self.is_bound and isinstance(self.instance.hora, time):
             self.initial["hora"] = self.instance.hora.strftime("%H:%M")
 
     def clean(self):
         cleaned = super().clean()
+        if not self.can_override_schedule and "permitir_fuera_horario" in self.data:
+            raise forms.ValidationError(_("No tienes permiso para esta excepción."))
+        self.instance._allow_schedule_override = bool(
+            self.can_override_schedule and cleaned.get("permitir_fuera_horario")
+        )
         if self.instance.pk and not cleaned.get("hora"):
             fecha = cleaned.get("fecha")
             servicio = cleaned.get("servicio")

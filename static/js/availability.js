@@ -4,8 +4,14 @@ document.addEventListener("DOMContentLoaded", () => {
   );
   const hourInput = document.querySelector('select[name="hora"]');
   const serviceInput = document.querySelector('select[name="servicio"]');
+  const dateTimeInput = document.querySelector('input[name="fecha_1"]');
+  const overrideInput = document.querySelector('input[name="permitir_fuera_horario"]');
   if (!dateInput || !hourInput || !serviceInput) return;
 
+  const allHours = Array.from(hourInput.options, (option) => option.value).filter(Boolean);
+  const initialDate = dateInput.value;
+  const initialService = serviceInput.value;
+  const exceptionalHour = hourInput.dataset.exceptionalHour;
   const availabilityUrl =
     window.AVAILABILITY_URL ||
     dateInput.dataset.availabilityUrl ||
@@ -85,6 +91,11 @@ document.addEventListener("DOMContentLoaded", () => {
     }
 
     const selected = hourInput.value;
+    if (overrideInput && overrideInput.checked) {
+      hourInput.setCustomValidity("");
+      renderHours({ available: allHours, unavailable: [] }, selected);
+      return;
+    }
     try {
       const availability = await fetchAvailability(serviceId, day);
       if (
@@ -97,6 +108,14 @@ document.addEventListener("DOMContentLoaded", () => {
         dateInput.value = "";
         renderHours({ available: [], unavailable: [] }, "");
         return;
+      }
+      if (
+        exceptionalHour && selected === exceptionalHour &&
+        normalizeDate(initialDate) === day && initialService === serviceId &&
+        !availability.available.includes(selected) &&
+        !availability.unavailable.includes(selected)
+      ) {
+        availability.available.push(selected);
       }
       renderHours(availability, selected, preserveUnavailableSelection);
       if (Number.isFinite(availability.refresh_in_ms) && availability.refresh_in_ms > 0) {
@@ -126,5 +145,11 @@ document.addEventListener("DOMContentLoaded", () => {
   });
   dateInput.addEventListener("change", () => updateHours({ explicit: true }));
   serviceInput.addEventListener("change", () => updateHours({ explicit: true }));
+  if (dateTimeInput) {
+    hourInput.addEventListener("change", () => {
+      if (hourInput.value) dateTimeInput.value = hourInput.value;
+    });
+  }
+  if (overrideInput) overrideInput.addEventListener("change", () => updateHours());
   updateHours({ preserveUnavailableSelection: true });
 });

@@ -176,11 +176,14 @@ def get_schedule_conflicts(*, day, windows=None, exclude_cita_id=None, use_speci
         for cita in citas
         if (
             blocked_date
-            or not _is_in_schedule(
-                day,
-                cita.hora,
-                int(getattr(cita.servicio, "duracion", 30) or 30),
-                windows,
+            or (
+                not cita.horario_excepcional
+                and not _is_in_schedule(
+                    day,
+                    cita.hora,
+                    int(getattr(cita.servicio, "duracion", 30) or 30),
+                    windows,
+                )
             )
             or any(
                 overlaps_block(
@@ -240,7 +243,7 @@ def _validation_context(day):
 
 def validate_datetime_for_booking(
     *, fecha, hora, fecha_hora, service_minutes, exclude_cita_id=None,
-    duration_overrides=None, _context=None,
+    duration_overrides=None, allow_schedule_override=False, _context=None,
 ):
     special, blocked, blocks, citas = (
         _validation_context(fecha) if _context is None else _context
@@ -248,14 +251,24 @@ def validate_datetime_for_booking(
     if blocked:
         raise ValidationError({"fecha": "Esta fecha está bloqueada. Selecciona otra."})
 
-    if fecha.weekday() >= 5 and not special:
+    if hora.minute % 30 or hora.second or hora.microsecond:
+        raise ValidationError({"hora": "La hora debe usar intervalos de 30 minutos."})
+
+    if hora.hour * 60 + hora.minute + service_minutes > 24 * 60:
+        raise ValidationError({"hora": "El servicio no puede atravesar la medianoche."})
+
+    closed_weekend = fecha.weekday() >= 5 and not special
+    if closed_weekend and not allow_schedule_override:
         raise ValidationError({"fecha": "¡El finde no curro mi niño!"})
 
     windows = (
         ((special.hora_apertura, special.hora_cierre),)
         if special else STANDARD_WINDOWS
     )
-    if not _is_in_schedule(fecha, hora, service_minutes, windows):
+    outside_schedule = closed_weekend or not _is_in_schedule(
+        fecha, hora, service_minutes, windows
+    )
+    if outside_schedule and not allow_schedule_override:
         raise ValidationError(
             {
                 "hora": (
@@ -285,6 +298,7 @@ def validate_datetime_for_booking(
         duration_overrides=duration_overrides,
     ):
         raise ValidationError({"hora": "Ya hay una cita que se solapa con ese horario."})
+    return bool(outside_schedule)
 
 
 def validate_service_duration_change(service, minutes):
@@ -302,6 +316,7 @@ def validate_service_duration_change(service, minutes):
             service_minutes=minutes,
             exclude_cita_id=cita.pk,
             duration_overrides={service.pk: minutes},
+            allow_schedule_override=cita.horario_excepcional,
             _context=context,
         )
 

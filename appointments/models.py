@@ -14,12 +14,15 @@ class Cita(models.Model):
     hora = models.TimeField()
     comentario = models.TextField(blank=True, null=True)
     vista = models.BooleanField(default=False)
+    horario_excepcional = models.BooleanField(default=False, editable=False)
 
     def __str__(self):
         return f'Cita para {self.usuario} el {self.fecha.date()} a las {self.hora}'
 
     def clean(self):
         super().clean()
+        allow_schedule_override = self.__dict__.pop("_allow_schedule_override", False)
+        self._exception_override_used = False
         if not self.fecha or not self.hora or not self.servicio_id:
             return
 
@@ -51,12 +54,13 @@ class Cita(models.Model):
                     self.hora = previous["hora"]
                     return
 
-        validate_datetime_for_booking(
+        exceptional = validate_datetime_for_booking(
             fecha=fecha,
             hora=hora,
             fecha_hora=fecha_hora,
             service_minutes=int(getattr(self.servicio, "duracion", 30) or 30),
             exclude_cita_id=self.pk,
+            allow_schedule_override=allow_schedule_override,
         )
         if fecha_hora < minimum_booking_start():
             raise ValidationError(
@@ -64,6 +68,8 @@ class Cita(models.Model):
             )
         self.fecha = fecha_hora
         self.hora = hora
+        self.horario_excepcional = exceptional
+        self._exception_override_used = exceptional
 
     def puede_cancelar(self):
         limite_cancelacion = self.fecha - timezone.timedelta(days=1)
