@@ -333,7 +333,7 @@ class AvailabilityMigrationTests(TransactionTestCase):
             MigrationExecutor(connection).migrate([("appointments", "0002_horarioespecial")])
             self.assertNotIn(table, connection.introspection.table_names())
         finally:
-            MigrationExecutor(connection).migrate([("appointments", "0003_booking_availability_lock")])
+            MigrationExecutor(connection).migrate([("appointments", "0004_cita_horario_excepcional")])
         self.assertEqual(list(BookingAvailabilityLock.objects.values_list("pk", "version")), [(1, 0)])
 
 
@@ -431,6 +431,26 @@ class MySQLAvailabilityConcurrencyTests(TransactionTestCase):
             second_client,
             reverse("appointments:reservar_cita"),
             {"servicio": self.service.pk, "fecha": self.day.isoformat(), "hora": "10:00"},
+        )
+        self.assertEqual((first[0], second[0]), (302, 200))
+        self.assertEqual(Cita.objects.count(), 1)
+
+    def test_public_booking_blocks_competing_exceptional_admin_booking(self):
+        long_service = Servicio.objects.create(
+            nombre="Largo", descripcion="Corte", precio=20, duracion=45
+        )
+        first, second = self.run_competing_posts(
+            self.admin_client,
+            reverse("admin:appointments_cita_add"),
+            {
+                "usuario": self.user.pk,
+                "servicio": long_service.pk,
+                "fecha_0": self.day.isoformat(),
+                "fecha_1": "12:30",
+                "hora": "12:30",
+                "permitir_fuera_horario": "on",
+            },
+            hour="12:30",
         )
         self.assertEqual((first[0], second[0]), (302, 200))
         self.assertEqual(Cita.objects.count(), 1)
