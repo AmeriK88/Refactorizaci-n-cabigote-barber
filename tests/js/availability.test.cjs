@@ -9,7 +9,11 @@ const script = readFileSync(
   "utf8",
 );
 
-function setup({ responses, date, service = "1", selected = "", excludeId = "", publicForm = false }) {
+function setup({
+  responses, date, service = "1", selected = "", excludeId = "",
+  publicForm = false, override = false, exceptionalHour = "", adminSplit = false,
+  adminTime = "",
+}) {
   class Option {
     constructor(text, value) {
       this.textContent = text;
@@ -35,15 +39,22 @@ function setup({ responses, date, service = "1", selected = "", excludeId = "", 
   }
 
   const dateInput = input(date);
+  const dateTimeInput = adminSplit ? input(adminTime) : null;
   if (publicForm) dateInput.dataset.availabilityAlerts = "true";
   const serviceInput = input(service);
   const hourInput = input(selected);
+  const overrideInput = override ? input("") : null;
+  if (overrideInput) overrideInput.checked = false;
   hourInput.dataset.unavailableLabel = "(No disponible)";
   hourInput.dataset.availabilityError = "No se pudo consultar la disponibilidad.";
   hourInput.dataset.excludeCitaId = excludeId;
+  hourInput.dataset.exceptionalHour = exceptionalHour;
   hourInput.setCustomValidity = function (message) { this.validationMessage = message; };
   hourInput.reportValidity = function () { this.validityReported = true; };
-  hourInput.options = [];
+  hourInput.options = Array.from({ length: 48 }, (_, index) => {
+    const hour = String(Math.floor(index / 2)).padStart(2, "0");
+    return new Option(`${hour}:${index % 2 ? "30" : "00"}`, `${hour}:${index % 2 ? "30" : "00"}`);
+  });
   hourInput.replaceChildren = function (...options) {
     this.options = options;
     this.value = "";
@@ -59,6 +70,8 @@ function setup({ responses, date, service = "1", selected = "", excludeId = "", 
   let onReady;
   const document = {
     querySelector(selector) {
+      if (selector.includes("permitir_fuera_horario")) return overrideInput;
+      if (selector === 'input[name="fecha_1"]') return dateTimeInput;
       if (selector.startsWith("input")) return dateInput;
       if (selector.includes("hora")) return hourInput;
       if (selector.includes("servicio")) return serviceInput;
@@ -106,11 +119,93 @@ function setup({ responses, date, service = "1", selected = "", excludeId = "", 
     },
   });
   onReady();
-  return { dateInput, serviceInput, hourInput, requests, timers, alerts };
+  return { dateInput, dateTimeInput, serviceInput, hourInput, overrideInput, requests, timers, alerts };
 }
 
 const settle = () => new Promise((resolve) => setImmediate(resolve));
 const option = (select, value) => select.options.find((item) => item.value === value);
+
+test("al seleccionar fecha y hora en admin consulta ISO y sincroniza fecha_1", async () => {
+  const state = setup({
+    date: "", service: "1", adminSplit: true,
+    responses: { "1|2027-01-04": { available: ["10:00"], unavailable: ["10:30"] } },
+  });
+  assert.equal(state.requests.length, 0);
+  state.dateInput.value = "2027-01-04";
+  state.dateInput.events.input();
+  await state.dateInput.events.change();
+  assert.equal(state.requests[0].get("date"), "2027-01-04");
+  assert.equal(state.requests[0].get("service_id"), "1");
+  assert.equal(option(state.hourInput, "10:00").disabled, false);
+  state.hourInput.value = "10:00";
+  state.hourInput.events.change();
+  assert.equal(state.dateTimeInput.value, "10:00");
+});
+
+test("al seleccionar primero la fecha y después el servicio consulta disponibilidad", async () => {
+  const state = setup({
+    date: "", service: "", adminSplit: true,
+    responses: { "1|2027-01-04": { available: ["10:00"], unavailable: ["10:30"] } },
+  });
+  state.dateInput.value = "2027-01-04";
+  await state.dateInput.events.change();
+  assert.equal(state.requests.length, 0);
+  state.serviceInput.value = "1";
+  await state.serviceInput.events.change();
+  assert.equal(state.requests[0].get("date"), "2027-01-04");
+  assert.equal(option(state.hourInput, "10:30").disabled, true);
+});
+
+test("en edición conserva la hora histórica hasta cambiar el desplegable", async () => {
+  const state = setup({
+    date: "04/01/2027", selected: "10:30", excludeId: "42", adminSplit: true,
+    adminTime: "10:00",
+    responses: { "1|2027-01-04": { available: ["10:30", "11:00"], unavailable: [] } },
+  });
+  await settle();
+  assert.equal(state.requests[0].get("date"), "2027-01-04");
+  assert.equal(state.requests[0].get("exclude_cita_id"), "42");
+  assert.equal(state.dateTimeInput.value, "10:00");
+  state.hourInput.value = "11:00";
+  state.hourInput.events.change();
+  assert.equal(state.dateTimeInput.value, "11:00");
+});
+
+test("la excepción administrativa muestra horas adicionales sin alterar el modo normal", async () => {
+  const state = setup({
+    date: "2027-01-04", override: true, adminSplit: true,
+    responses: { "1|2027-01-04": { available: ["10:00"], unavailable: ["10:30"] } },
+  });
+  await settle();
+  assert.equal(option(state.hourInput, "22:00"), undefined);
+  state.overrideInput.checked = true;
+  await state.overrideInput.events.change();
+  assert.equal(state.requests.length, 1);
+  assert.equal(option(state.hourInput, "22:00").disabled, false);
+  state.hourInput.value = "22:00";
+  state.hourInput.events.change();
+  assert.equal(state.dateTimeInput.value, "22:00");
+  state.overrideInput.checked = false;
+  await state.overrideInput.events.change();
+  assert.equal(option(state.hourInput, "22:00"), undefined);
+  assert.equal(option(state.hourInput, "10:30").disabled, true);
+});
+
+test("la edición conserva la hora excepcional solo para la fecha y servicio originales", async () => {
+  const state = setup({
+    date: "2027-01-04", selected: "22:00", excludeId: "42", exceptionalHour: "22:00",
+    responses: {
+      "1|2027-01-04": { available: ["10:00"], unavailable: [] },
+      "2|2027-01-04": { available: ["10:00"], unavailable: [] },
+    },
+  });
+  await settle();
+  assert.equal(state.hourInput.value, "22:00");
+  assert.equal(option(state.hourInput, "22:00").disabled, false);
+  state.serviceInput.value = "2";
+  await state.serviceInput.events.change();
+  assert.equal(option(state.hourInput, "22:00"), undefined);
+});
 
 test("informa de errores de disponibilidad y permite reintentar", async () => {
   const state = setup({

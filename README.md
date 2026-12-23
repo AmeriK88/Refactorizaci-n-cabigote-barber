@@ -130,6 +130,12 @@ python manage.py runserver
 
 By default, Django's development server is available at `http://127.0.0.1:8000/`. The admin path may be language-prefixed, for example `/es/admin/`, depending on URL configuration.
 
+An active staff member with permission to add or change appointments can opt in
+to an out-of-schedule booking in Django Admin. The other availability rules,
+including blocked periods, notice, overlaps and the midnight boundary, still
+apply; the admin history records an exception when used. Public availability
+is unchanged. The appointment migration must be applied before using this feature.
+
 
 ## Tests and quality checks
 
