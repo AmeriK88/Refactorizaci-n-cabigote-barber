@@ -4,7 +4,7 @@
 
 Ca'Bigote brings together online appointments, customer accounts, services, reviews, email notifications, reporting, and a customized administration experience. The public website is responsive and includes Progressive Web App (PWA) support with an offline fallback.
 
-**Application version:** `3.5.0` *(planned release; confirm against the version configured in the repository before publishing)*
+**Application version:** `3.7.0` *(planned release; confirm against the version configured in the repository before publishing)*
 
 > **Project status:** Actively developed. Features and deployment behavior should be verified against the current branch before a production release.
 
